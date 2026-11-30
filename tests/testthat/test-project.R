@@ -50,6 +50,36 @@ test_that("export_schemas writes JSON Schema and Table Schema", {
   ts <- jsonlite::read_json(file.path(p, "forms", "extraction.data.tableschema.json"))
   st <- Filter(function(f) f$name == "statistic_type", ts$fields)[[1]]
   expect_true("mean_sd" %in% unlist(st$constraints$enum))
+
+  # Optional enum exports JSON null (not literal "NA")
+  add_group_fact(p, "onset", c("early", "late"), "Onset.")
+  export_schemas(p)
+  js2 <- jsonlite::read_json(file.path(p, "forms", "extraction.schema.json"))
+  onset_enum <- js2$properties$metadata$properties$groups$items$properties$onset$enum
+  expect_false("NA" %in% unlist(onset_enum))
+  expect_true(any(vapply(onset_enum, is.null, logical(1))))
+})
+
+test_that("form profiles are declared, inferred backwards-compatibly and checked", {
+  p <- local_project()
+  s <- get_schema(p)
+  expect_equal(metawoRld:::.form_profiles(s), c("bibliographic", "groups", "quantitative"))
+  expect_length(metawoRld:::.check_form_profiles(s), 0)
+
+  # Backwards compatibility: a form without `_form.profiles` infers its profiles
+  f <- file.path(p, "forms", "extraction.yml")
+  txt <- readLines(f)
+  writeLines(txt[!grepl("^  profiles:", txt)], f)
+  s_legacy <- get_schema(p)
+  expect_null(s_legacy$`_form`$profiles)
+  expect_setequal(metawoRld:::.form_profiles(s_legacy), c("bibliographic", "groups", "quantitative"))
+
+  # Breaking a declared profile fails check_project() and analysis_data()
+  writeLines(sub("value1:", "estimate:", txt, fixed = TRUE), f)
+  chk <- suppressMessages(check_project(p))
+  expect_true(any(chk$level == "error" & grepl("Profile 'quantitative' requires data_points\\[\\]\\.value1", chk$message)))
+  expect_error(analysis_data(p, list(name = "A", variable = "X", measure = "MN", group = "G")),
+               "requires the 'quantitative' profile")
 })
 
 test_that("use_templates keeps edits unless overwrite = TRUE", {

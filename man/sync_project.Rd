@@ -4,7 +4,12 @@
 \alias{sync_project}
 \title{Share and fetch work with the rest of the team}
 \usage{
-sync_project(path = ".", message = NULL, push = TRUE)
+sync_project(
+  path = ".",
+  message = NULL,
+  push = TRUE,
+  person = getOption("metawoRld.person")
+)
 }
 \arguments{
 \item{path}{Project root.}
@@ -13,6 +18,9 @@ sync_project(path = ".", message = NULL, push = TRUE)
 
 \item{push}{Send your changes? Defaults to \code{TRUE}. Set \code{FALSE} to only
 fetch.}
+
+\item{person}{Optional person id used as Git author fallback if Git has no
+\code{user.email} configured.}
 }
 \value{
 A list with \code{committed} (logical), \code{new_submissions} (tibble of

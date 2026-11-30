@@ -4,18 +4,32 @@
 \alias{commit_project}
 \title{Save (commit) the project's changes}
 \usage{
-commit_project(path = ".", message)
+commit_project(
+  path = ".",
+  message,
+  all = FALSE,
+  person = getOption("metawoRld.person")
+)
 }
 \arguments{
 \item{path}{Project root.}
 
 \item{message}{Commit message.}
+
+\item{all}{Stage all untracked files in the repository (\verb{git add -A})?
+Defaults to \code{FALSE} (only recognized metawoRld project paths and updates
+to already-tracked files are staged).}
+
+\item{person}{Optional person id used as Git author fallback if Git has no
+\code{user.email} configured.}
 }
 \value{
 \code{TRUE} if a commit was made, invisibly.
 }
 \description{
 Used after actions in the metawoRld app, so the Git history reads like a
-log of the review. Does nothing if the project is not a Git repository or
-nothing changed.
+log of the review. By default stages only recognized metawoRld project files
+and tracked changes so unrelated untracked files dropped into the folder are
+not accidentally committed. Does nothing if the project is not a Git
+repository or nothing changed.
 }

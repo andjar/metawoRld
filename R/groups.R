@@ -65,10 +65,20 @@
   unique(out)
 }
 
+.group_fact_fields <- function(df, schema = NULL) {
+  items <- if (is.list(schema)) schema$metadata$groups$`_items` else NULL
+  if (!is.null(items)) {
+    flds <- .schema_fields(items)
+    explicit <- flds[vapply(flds, function(f) isTRUE(items[[f]]$`_fact`), logical(1))]
+    if (length(explicit)) return(intersect(union(explicit, setdiff(names(df), .group_structural)), names(df)))
+  }
+  setdiff(names(df), .group_structural)
+}
+
 # Facts of each group, with inherited values filled in.
-.group_facts <- function(groups) {
+.group_facts <- function(groups, schema = NULL) {
   df <- .groups_df(groups)
-  facts <- setdiff(names(df), .group_structural)
+  facts <- .group_fact_fields(df, schema)
   out <- df[, c("group_id", "name", "parent_group_id", facts), drop = FALSE]
   for (f in facts) {
     own <- as.character(df[[f]])
@@ -166,28 +176,48 @@ group_category <- function(groups, rules) {
 #             or "pool" (prefer pooling complete subgroups)
 # Returns list(units = list of list(groups, how)), or a reason when nothing is
 # usable.
-.select_level <- function(df, members, has_data, policy = "reported") {
+.select_level <- function(df, members, has_data, policy = "reported", dt_n = NULL) {
   members <- intersect(members, df$group_id)
   top <- members[!vapply(members, function(g) any(.ancestors(df, g) %in% members), logical(1))]
-  facts <- .group_facts(df)
-  own_set <- function(g) {
-    row <- df[match(g, df$group_id), setdiff(names(df), .group_structural), drop = FALSE]
-    nm <- names(row)[!is.na(unlist(row)) & nzchar(unlist(row))]
-    paste(sort(nm), collapse = "+")
+  fact_cols <- .group_fact_fields(df)
+  own_facts <- function(g) {
+    if (!length(fact_cols)) return(character(0))
+    row <- df[match(g, df$group_id), fact_cols, drop = FALSE]
+    vals <- unlist(row)
+    names(row)[!is.na(vals) & nzchar(vals)]
   }
-  n_of <- function(g) suppressWarnings(as.numeric(df$sample_size[match(g, df$group_id)]))
+  own_set <- function(g) paste(sort(own_facts(g)), collapse = "+")
+  meta_n <- function(g) if ("sample_size" %in% names(df)) suppressWarnings(as.numeric(df$sample_size[match(g, df$group_id)])) else rep(NA_real_, length(g))
+  n_of <- function(g) {
+    mn <- meta_n(g)
+    if (is.null(dt_n)) return(mn)
+    dn <- unname(dt_n[as.character(g)])
+    ifelse(!is.na(dn), dn, mn)
+  }
   resolve <- function(g) {
     reported <- if (g %in% has_data) list(groups = g, how = "reported") else NULL
     if (identical(policy, "reported") && !is.null(reported)) return(reported)
     kids <- df$group_id[!is.na(df$parent_group_id) & df$parent_group_id == g]
-    if (length(kids) && "sample_size" %in% names(df)) {
-      dims <- split(kids, vapply(kids, own_set, character(1)))
-      for (k in dims) {
-        if (!isTRUE(all.equal(sum(n_of(k)), n_of(g))) || anyNA(n_of(k))) next
-        parts <- lapply(k, resolve)
-        if (any(vapply(parts, is.null, logical(1)))) next
-        return(list(groups = unlist(lapply(parts, `[[`, "groups")),
-                    how = paste0("pooled subgroups (", paste(k, collapse = " + "), ")")))
+    if (length(kids)) {
+      # Candidate splits: exact same own fact set, plus groups sharing any single own fact dimension.
+      cands <- unname(split(kids, vapply(kids, own_set, character(1))))
+      all_f <- unique(unlist(lapply(kids, own_facts)))
+      for (fc in all_f) {
+        sub_k <- kids[vapply(kids, function(x) fc %in% own_facts(x), logical(1))]
+        if (length(sub_k) > 1 && !any(vapply(cands, function(c) setequal(c, sub_k), logical(1)))) {
+          cands[[length(cands) + 1]] <- sub_k
+        }
+      }
+      ng <- n_of(g)
+      if (!is.na(ng)) {
+        for (k in cands) {
+          nk <- n_of(k)
+          if (anyNA(nk) || !isTRUE(all.equal(sum(nk), ng))) next
+          parts <- lapply(k, resolve)
+          if (any(vapply(parts, is.null, logical(1)))) next
+          return(list(groups = unlist(lapply(parts, `[[`, "groups")),
+                      how = paste0("pooled subgroups (", paste(k, collapse = " + "), ")")))
+        }
       }
     }
     reported
@@ -198,14 +228,36 @@ group_category <- function(groups, rules) {
   list(units = units, missing = setdiff(top, names(units)))
 }
 
+# Rank candidate rows for a single group at one timepoint by statistical
+# fidelity (directly reported mean/SD before converted medians/SE/CI).
+.stat_rank <- function(conversion) {
+  ranks <- c("reported" = 1L, "SE to SD" = 2L, "CI to SD" = 3L, "Wan 2014 (IQR)" = 4L, "Wan 2014 (range)" = 5L)
+  r <- unname(ranks[as.character(conversion)])
+  r[is.na(r)] <- 6L
+  r
+}
+
 # Combine selected units of one arm into one set of participants.
 .arm_rows <- function(dt, units) {
   ids <- unlist(lapply(units, `[[`, "groups"))
   how <- unname(vapply(units, `[[`, character(1), "how"))
   rows <- dt[dt$group_id %in% ids, , drop = FALSE]
-  rows <- rows[!duplicated(rows$group_id), , drop = FALSE]
+  ambiguous <- character(0)
+  if (nrow(rows) && any(duplicated(rows$group_id))) {
+    picked_rows <- lapply(unique(rows$group_id), function(gid) {
+      sub <- rows[rows$group_id == gid, , drop = FALSE]
+      if (nrow(sub) == 1L) return(sub)
+      rk <- if ("conversion" %in% names(sub)) .stat_rank(sub$conversion) else rep(1L, nrow(sub))
+      best <- which(rk == min(rk))
+      if (length(best) > 1L) {
+        ambiguous <<- c(ambiguous, paste0(gid, " (", length(best), " matching rows; kept ", sub$measurement_id[best[1]], ")"))
+      }
+      sub[best[1], , drop = FALSE]
+    })
+    rows <- dplyr::bind_rows(picked_rows)
+  }
   desc <- if (length(units) > 1) paste0("combined groups: ", paste(paste0(names(units), " (", how, ")"), collapse = ", ")) else how[1]
-  list(rows = rows, how = desc, groups = ids)
+  list(rows = rows, how = desc, groups = ids, ambiguous = ambiguous)
 }
 
 #' Groups waiting for a fact
@@ -233,11 +285,14 @@ refinement_queue <- function(path = ".", field, category = NULL) {
   out <- list()
   for (sid in list_studies(proj_path)) {
     g <- read_study(proj_path, sid)$metadata$groups
-    f <- .group_facts(g)
+    f <- .group_facts(g, schema)
     if (!nrow(f)) next
     val <- if (field %in% names(f)) f[[field]] else rep(NA_character_, nrow(f))
     keep <- is.na(val)
-    if (!is.null(category)) keep <- keep & f$group_id %in% group_memberships(g, rules)$group_id[group_memberships(g, rules)$category == category]
+    if (!is.null(category)) {
+      gm <- group_memberships(g, rules)
+      keep <- keep & f$group_id %in% gm$group_id[gm$category == category]
+    }
     if (any(keep)) out[[length(out) + 1]] <- dplyr::tibble(study_id = sid, group_id = f$group_id[keep], name = f$name[keep],
                                                            parent_group_id = f$parent_group_id[keep])
   }
@@ -249,7 +304,7 @@ refinement_queue <- function(path = ".", field, category = NULL) {
 
 # Flags (check_values format) for one study: subgroup sizes per split, and
 # subgroups that do not reproduce the reported total.
-.subgroup_flags <- function(d, meta, rules) {
+.subgroup_flags <- function(d, meta, rules, schema = NULL) {
   sev <- rules$checks
   df <- .groups_df(meta$groups)
   out <- list()
@@ -259,9 +314,12 @@ refinement_queue <- function(path = ".", field, category = NULL) {
   }
   if (!nrow(df) || !"sample_size" %in% names(df)) return(out)
   n_of <- function(g) suppressWarnings(as.numeric(df$sample_size[match(g, df$group_id)]))
+  fact_cols <- .group_fact_fields(df, schema)
   own_set <- function(g) {
-    row <- df[match(g, df$group_id), setdiff(names(df), .group_structural), drop = FALSE]
-    paste(sort(names(row)[!is.na(unlist(row)) & nzchar(unlist(row))]), collapse = "+")
+    if (!length(fact_cols)) return("")
+    row <- df[match(g, df$group_id), fact_cols, drop = FALSE]
+    vals <- unlist(row)
+    paste(sort(names(row)[!is.na(vals) & nzchar(vals)]), collapse = "+")
   }
   for (p in unique(stats::na.omit(df$parent_group_id))) {
     if (!p %in% df$group_id) next
@@ -280,12 +338,14 @@ refinement_queue <- function(path = ".", field, category = NULL) {
         same <- Reduce(`&`, lapply(key, function(c) (is.na(d[[c]]) & is.na(dp[[c]][i])) | (!is.na(d[[c]]) & d[[c]] %in% dp[[c]][i])))
         kd <- d[same & d$group_id %in% k, , drop = FALSE]
         if (!setequal(kd$group_id, k) || any(duplicated(kd$group_id))) next
-        tot_ms <- to_mean_sd(dp$statistic_type[i], dp$value1[i], dp$value2[i], dp$value3 %||% NA, dp$sample_size[i] %||% np)
+        v3_p <- if ("value3" %in% names(dp)) dp$value3[i] else NA
+        n_p <- if ("sample_size" %in% names(dp) && !is.na(dp$sample_size[i])) dp$sample_size[i] else np
+        tot_ms <- to_mean_sd(dp$statistic_type[i], dp$value1[i], dp$value2[i], v3_p, n_p)
         if (is.na(tot_ms$mean) || !identical(tot_ms$conversion, "reported")) next
-        ms <- to_mean_sd(kd$statistic_type, kd$value1, kd$value2, if ("value3" %in% names(kd)) kd$value3 else NA,
-                         ifelse(is.na(kd$sample_size), n_of(kd$group_id), kd$sample_size))
+        kn <- ifelse(is.na(kd$sample_size), n_of(kd$group_id), suppressWarnings(as.numeric(kd$sample_size)))
+        ms <- to_mean_sd(kd$statistic_type, kd$value1, kd$value2, if ("value3" %in% names(kd)) kd$value3 else NA, kn)
         if (anyNA(ms$mean) || !all(ms$conversion == "reported")) next
-        pooled <- .combine_groups(data.frame(group_id = kd$group_id, sample_size = n_of(kd$group_id), mean = ms$mean, sd = ms$sd), FALSE)
+        pooled <- .combine_groups(data.frame(group_id = kd$group_id, sample_size = kn, mean = ms$mean, sd = ms$sd), FALSE)
         off <- function(a, b, rel) !is.na(a) && !is.na(b) && abs(a - b) > max(rel * abs(b), 0.0051)
         if (off(pooled$mean, tot_ms$mean, 0.01) || off(pooled$sd, tot_ms$sd, 0.02)) {
           add(as.character(dp$measurement_id[i]), "subgroup_total",
@@ -325,26 +385,48 @@ add_group_fact <- function(path = ".", name, values = NULL, description) {
   if (name %in% .schema_fields(schema$metadata$groups$`_items`)) rlang::abort(paste0("Groups already have a field `", name, "`."))
   f <- fs::path(proj_path, "forms", "extraction.yml")
   x <- readLines(f, warn = FALSE)
-  g <- grep("^  groups:\\s*$", x)
-  it <- g + grep("^    _items:\\s*$", x[(g + 1):length(x)])[1]
-  if (!length(g) || is.na(it)) rlang::abort("Could not find metadata.groups._items in forms/extraction.yml.")
+  # Locate metadata.groups._items respecting arbitrary indentation & inline comments.
+  g <- grep("^\\s+groups:\\s*(#.*)?$", x)[1]
+  if (is.na(g)) rlang::abort("Could not find metadata.groups._items in forms/extraction.yml.")
+  g_ind <- nchar(sub("^(\\s*).*$", "\\1", x[g]))
+  rest <- x[(g + 1):length(x)]
+  it_rel <- grep("^\\s+_items:\\s*(#.*)?$", rest)[1]
+  if (is.na(it_rel)) rlang::abort("Could not find metadata.groups._items in forms/extraction.yml.")
+  it <- g + it_rel
+  it_ind <- nchar(sub("^(\\s*).*$", "\\1", x[it]))
+  # Determine field indentation inside _items (default: _items indent + step).
+  step <- max(2L, it_ind - g_ind)
+  field_ind <- it_ind + step
   end <- it
-  while (end < length(x) && (grepl("^\\s*$", x[end + 1]) || grepl("^      ", x[end + 1]) || grepl("^\\s*#", x[end + 1]))) end <- end + 1
+  while (end < length(x)) {
+    nxt <- x[end + 1]
+    if (grepl("^\\s*$", nxt) || grepl("^\\s*#", nxt)) { end <- end + 1; next }
+    nxt_ind <- nchar(sub("^(\\s*).*$", "\\1", nxt))
+    if (nxt_ind <= it_ind) break
+    if (end == it) field_ind <- nxt_ind
+    end <- end + 1
+  }
   while (end > it && grepl("^\\s*$", x[end])) end <- end - 1
-  q <- function(s) paste0("\"", gsub("\"", "'", s), "\"")
-  block <- c(paste0("      ", name, ":"),
-             if (length(values)) c("        _type: enum", paste0("        _values: [", paste(vapply(values, q, ""), collapse = ", "), "]"))
-             else "        _type: string",
-             paste0("        _description: ", q(description)),
-             "        _required: false")
+  pad1 <- strrep(" ", field_ind)
+  pad2 <- strrep(" ", field_ind + step)
+  q <- function(s) paste0("\"", gsub("\"", "'", as.character(s %||% "")), "\"")
+  block <- c(paste0(pad1, name, ":"),
+             if (length(values)) c(paste0(pad2, "_type: enum"), paste0(pad2, "_values: [", paste(vapply(values, q, ""), collapse = ", "), "]"))
+             else paste0(pad2, "_type: string"),
+             paste0(pad2, "_description: ", q(description)),
+             paste0(pad2, "_required: false"),
+             paste0(pad2, "_fact: true"))
   x <- append(x, block, after = end)
-  v <- grep("^  version:", x)[1]
-  new_version <- NA_character_
+
+  # Bump minor version from the parsed schema (handles quoted versions & comments).
+  cur_ver <- as.character(schema$`_form`$version %||% "1.0.0")
+  parts <- suppressWarnings(as.integer(strsplit(cur_ver, ".", fixed = TRUE)[[1]]))
+  parts <- c(parts[!is.na(parts)], 0L, 0L, 0L)[1:3]
+  new_version <- paste(parts[1], parts[2] + 1L, 0L, sep = ".")
+  v <- grep("^\\s+version:\\s*", x)[1]
   if (!is.na(v)) {
-    parts <- as.integer(strsplit(sub("^  version:\\s*", "", x[v]), ".", fixed = TRUE)[[1]])
-    parts <- c(parts, 0L, 0L)[1:3]
-    new_version <- paste(parts[1], parts[2] + 1L, 0L, sep = ".")
-    x[v] <- paste0("  version: ", new_version)
+    v_ind <- sub("^(\\s*).*$", "\\1", x[v])
+    x[v] <- paste0(v_ind, "version: ", new_version)
   }
   writeLines(x, f)
   get_schema(proj_path, "extraction")   # fail loudly if the result does not parse

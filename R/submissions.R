@@ -117,9 +117,12 @@ check_submission <- function(path = ".", study_id, extraction_id) {
 #' @param study_id Only this study. Defaults to all.
 #' @param status Only these statuses (`pending`, `accepted`, `rejected`,
 #'   `superseded`). Defaults to all.
+#' @param viewer Optional person id viewing the list. When set, pending
+#'   submissions marked `blind: true` from other people are hidden unless
+#'   `viewer` has the `arbiter` or `admin` role in `people.yml`.
 #' @return A tibble with one row per submission.
 #' @export
-list_submissions <- function(path = ".", study_id = NULL, status = NULL) {
+list_submissions <- function(path = ".", study_id = NULL, status = NULL, viewer = NULL) {
   proj_path <- .check_project(path)
   empty <- dplyr::tibble(study_id = character(0), extraction_id = character(0), person = character(0),
                          channel = character(0), tool = character(0), form_version = character(0),
@@ -136,7 +139,11 @@ list_submissions <- function(path = ".", study_id = NULL, status = NULL) {
       f <- fs::path(d, "submission.yml")
       s <- if (fs::file_exists(f)) yaml::read_yaml(f) else list()
       dc <- fs::path(d, "data.csv")
-      n <- if (fs::file_exists(dc)) max(0L, length(readLines(dc, warn = FALSE)) - 1L) else 0L
+      n <- if (fs::file_exists(dc)) {
+        tryCatch(nrow(readr::read_csv(dc, col_select = 1, col_types = readr::cols(.default = "c"),
+                                      progress = FALSE, show_col_types = FALSE)),
+                 error = function(e) max(0L, length(readLines(dc, warn = FALSE)) - 1L))
+      } else 0L
       rows[[length(rows) + 1]] <- dplyr::tibble(
         study_id = sid, extraction_id = fs::path_file(d),
         person = as.character(s$person %||% NA), channel = as.character(s$channel %||% NA),
@@ -149,6 +156,15 @@ list_submissions <- function(path = ".", study_id = NULL, status = NULL) {
   }
   out <- dplyr::bind_rows(empty, rows)
   if (!is.null(status)) out <- out[out$status %in% status, , drop = FALSE]
+  if (!is.null(viewer) && nrow(out)) {
+    pp <- read_people(proj_path)
+    roles <- strsplit(pp$roles[match(viewer, pp$id)] %||% "", "; ", fixed = TRUE)[[1]]
+    can_see_blind <- any(roles %in% c("admin", "arbiter"))
+    if (!can_see_blind) {
+      hide <- out$status == "pending" & out$blind & !is.na(out$person) & out$person != viewer
+      out <- out[!hide, , drop = FALSE]
+    }
+  }
   out[order(out$study_id, out$created), , drop = FALSE]
 }
 
@@ -278,6 +294,10 @@ reconcile <- function(path = ".", study_id, extraction_ids = NULL, base = NULL, 
   schema <- get_schema(proj_path, "extraction")
   ext <- .load_extractions(proj_path, study_id, extraction_ids, schema)
   ids <- names(ext)
+  not_pending <- ids[vapply(ext, function(e) !identical(e$submission$status %||% "pending", "pending"), logical(1))]
+  if (length(not_pending)) {
+    rlang::abort(paste0("Submission(s) not pending: ", paste(not_pending, collapse = ", "), "."))
+  }
   base <- base %||% ids[1]
   if (!base %in% ids) rlang::abort("`base` must be one of the extractions.")
   cmp <- .compare(ext, schema)
@@ -301,7 +321,10 @@ reconcile <- function(path = ".", study_id, extraction_ids = NULL, base = NULL, 
   for (i in which(choices$part == "metadata")) {
     k <- choices$key[i]
     if (!is.na(choices$from[i])) meta[k] <- list(ext[[choices$from[i]]]$metadata[[k]])
-    else meta[[k]] <- choices$value[i]
+    else {
+      mtype <- if (is.list(schema$metadata[[k]])) schema$metadata[[k]]$`_type` %||% "string" else "string"
+      meta[[k]] <- .coerce_value(choices$value[i], mtype)
+    }
   }
   meta <- .clean_for_yaml(meta)
 
@@ -340,17 +363,29 @@ reconcile <- function(path = ".", study_id, extraction_ids = NULL, base = NULL, 
   ext_sigs <- lapply(keyed, sig)
   meta_sig <- .meta_signature(meta)
   prov_rows <- list()
-  attribute <- function(id, agree) {
+  attribute <- function(id, agree, key = NULL) {
     from <- if (base %in% agree) base else if (length(agree)) agree[1] else NA
     if (is.na(from)) {
       c(measurement_id = id, extraction_id = "", agreed_with = "", person = person, channel = "reconcile",
         tool = .tool_string(), model = "", source_sha256 = "", timestamp = .now())
     } else {
       s <- ext[[from]]$submission
+      # Honour per-row provenance from the source submission if provided.
+      gp <- ext[[from]]$provenance
+      src_mid <- if (identical(id, "_metadata")) "_metadata" else if (!is.null(key)) {
+        kd <- keyed[[from]]
+        m <- match(key, kd$.key)
+        if (!is.na(m)) as.character(kd$measurement_id[m]) else id
+      } else id
+      gr <- if (nrow(gp)) match(src_mid, gp$measurement_id) else NA_integer_
+      pick_p <- function(col, fallback) {
+        v <- if (!is.na(gr) && col %in% names(gp)) as.character(gp[[col]][gr]) else ""
+        if (is.na(v) || !nzchar(v)) as.character(fallback %||% "") else v
+      }
       c(measurement_id = id, extraction_id = from, agreed_with = paste(setdiff(agree, from), collapse = "; "),
-        person = as.character(s$person %||% ""), channel = as.character(s$channel %||% ""),
-        tool = as.character(s$tool %||% ""), model = as.character(s$model %||% ""),
-        source_sha256 = as.character(s$source_sha256 %||% ""), timestamp = as.character(s$created %||% ""))
+        person = pick_p("person", s$person), channel = pick_p("channel", s$channel),
+        tool = pick_p("tool", s$tool), model = pick_p("model", s$model),
+        source_sha256 = pick_p("source_sha256", s$source_sha256), timestamp = pick_p("timestamp", s$created))
     }
   }
   agree_meta <- ids[vapply(ids, function(x) identical(.meta_signature(.clean_for_yaml(ext[[x]]$metadata)), meta_sig), logical(1))]
@@ -358,17 +393,20 @@ reconcile <- function(path = ".", study_id, extraction_ids = NULL, base = NULL, 
   for (r in seq_len(nrow(final))) {
     k <- final$.key[r]
     agree <- ids[vapply(ids, function(x) isTRUE(ext_sigs[[x]][k] == final_sig[k]), logical(1))]
-    prov_rows[[r + 1]] <- attribute(as.character(final$measurement_id[r]), agree)
+    prov_rows[[r + 1]] <- attribute(as.character(final$measurement_id[r]), agree, key = k)
   }
   prov <- as.data.frame(do.call(rbind, prov_rows), stringsAsFactors = FALSE)
   final$.key <- NULL
 
-  reports <- ext[[base]]$study$reports
+  base_meta <- .clean_for_yaml(ext[[base]]$metadata)
+  reports_changed <- !identical(meta$doi %||% NULL, base_meta$doi %||% NULL) ||
+                     !identical(meta$pmid %||% NULL, base_meta$pmid %||% NULL)
+  reports <- if (reports_changed) .reports_from_metadata(meta) else ext[[base]]$study$reports
   errs <- .validate_parts(meta, final, schema)
   if (length(errs)) .abort_validation(study_id, errs)
   dir <- add_study_data(proj_path, study_id, meta, final, reports = reports, provenance = prov,
                         overwrite = fs::dir_exists(.study_dir(proj_path, study_id)))
-  for (x in ids) .set_submission_status(proj_path, study_id, x, person, "accepted", reconciled = TRUE)
+  for (x in ids) .set_submission_status(proj_path, study_id, x, person, "accepted", reconciled = TRUE, keep_accepted = ids)
   .link_reports(proj_path, study_id, reports)
   rlang::inform(paste0("Reconciled ", length(ids), " extractions into data/", study_id, " (",
                        sum(!cmp$agree), " disagreement(s), ", nrow(choices), " choice(s))."))
@@ -465,6 +503,11 @@ amend_study <- function(path = ".", study_id, person, groups = NULL, data = NULL
     new <- as.data.frame(.as_data_points(data), stringsAsFactors = FALSE)
     if (!"measurement_id" %in% names(new)) rlang::abort("`data` needs a `measurement_id` column.")
     d <- d[!d$measurement_id %in% new$measurement_id, , drop = FALSE]
+    for (cn in intersect(names(d), names(new))) {
+      if (is.numeric(d[[cn]]) && is.character(new[[cn]])) new[[cn]] <- suppressWarnings(as.numeric(new[[cn]]))
+      else if (is.character(d[[cn]]) && !is.character(new[[cn]])) new[[cn]] <- as.character(new[[cn]])
+      else if (is.logical(d[[cn]]) && is.character(new[[cn]])) new[[cn]] <- as.logical(new[[cn]])
+    }
     d <- dplyr::bind_rows(d, new)
   }
   id <- submit_study(proj_path, study_id, meta, d, person = person, channel = channel, reports = s$study$reports)
@@ -561,7 +604,8 @@ submission_template <- function(path = ".", dir) {
   if (!nrow(data)) return(character(0))
   rules <- tryCatch(read_rules(proj_path), error = function(e) NULL)
   if (is.null(rules)) return(character(0))
-  fl <- .check_study_values(data, metadata, rules)
+  schema <- tryCatch(get_schema(proj_path, "extraction"), error = function(e) NULL)
+  fl <- .check_study_values(data, metadata, rules, schema = schema)
   if (!nrow(fl)) return(character(0))
   paste0(fl$measurement_id, ": ", fl$message, " [", fl$check, "]")
 }
@@ -583,7 +627,8 @@ submission_template <- function(path = ".", dir) {
   out
 }
 
-.set_submission_status <- function(proj_path, study_id, extraction_id, person, status, reconciled = FALSE) {
+.set_submission_status <- function(proj_path, study_id, extraction_id, person, status,
+                                   reconciled = FALSE, keep_accepted = extraction_id) {
   f <- fs::path(proj_path, "submissions", study_id, extraction_id, "submission.yml")
   sub <- yaml::read_yaml(f)
   sub$status <- status
@@ -591,9 +636,8 @@ submission_template <- function(path = ".", dir) {
   yaml::write_yaml(sub, f)
   if (status == "accepted") {
     others <- list_submissions(proj_path, study_id, status = "accepted")
-    keep <- others$extraction_id[others$extraction_id != extraction_id]
-    if (reconciled) keep <- character(0)
-    for (x in keep) {
+    sup <- setdiff(others$extraction_id, unique(c(extraction_id, keep_accepted)))
+    for (x in sup) {
       g <- fs::path(proj_path, "submissions", study_id, x, "submission.yml")
       s2 <- yaml::read_yaml(g)
       s2$status <- "superseded"
@@ -632,16 +676,16 @@ submission_template <- function(path = ".", dir) {
   e <- schema$`_form`$entry
   k <- unlist(c(e$rows, e$columns, e$context))
   if (!length(k)) k <- c("variable_name", "group_id", "method_id", "timepoint", "statistic_type")
-  intersect(setdiff(k, .hash_exclude), cols)
+  intersect(setdiff(k, .hash_exclude_fields(schema)), cols)
 }
 
 .value_fields <- function(schema, cols) {
-  setdiff(intersect(.schema_fields(schema$data_points$`_items`), cols), c(.key_fields(schema, cols), .hash_exclude))
+  setdiff(intersect(.schema_fields(schema$data_points$`_items`), cols), c(.key_fields(schema, cols), .hash_exclude_fields(schema)))
 }
 
 .fmt_values <- function(x) {
   # Element-wise, so a value is written the same whatever its neighbours are.
-  out <- as.character(x)
+  out <- if (is.numeric(x)) vapply(x, function(v) if (is.na(v)) NA_character_ else format(v, digits = 15), character(1)) else as.character(x)
   out[is.na(x)] <- NA_character_
   out
 }

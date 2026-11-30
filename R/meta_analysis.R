@@ -69,16 +69,18 @@ to_mean_sd <- function(statistic_type, value1, value2, value3, n) {
   mean <- rep(NA_real_, k); sd <- rep(NA_real_, k); conv <- rep(NA_character_, k)
   st <- as.character(statistic_type)
   i <- st %in% "mean_sd"; mean[i] <- v1[i]; sd[i] <- v2[i]; conv[i] <- "reported"
-  i <- st %in% "mean_se"; mean[i] <- v1[i]; sd[i] <- v2[i] * sqrt(n[i]); conv[i] <- "SE to SD"
-  i <- st %in% "mean_ci95" & n > 1
+  i <- st %in% "mean_se" & !is.na(n) & n > 0; mean[i] <- v1[i]; sd[i] <- v2[i] * sqrt(n[i]); conv[i] <- "SE to SD"
+  i <- st %in% "mean_ci95" & !is.na(n) & n > 1
   mean[i] <- v1[i]; sd[i] <- sqrt(n[i]) * (v3[i] - v2[i]) / (2 * stats::qt(0.975, n[i] - 1)); conv[i] <- "CI to SD"
-  i <- st %in% "median_iqr" & n > 0
+  i <- st %in% "median_iqr" & !is.na(n) & n > 1
   mean[i] <- (v2[i] + v1[i] + v3[i]) / 3
   sd[i] <- (v3[i] - v2[i]) / (2 * stats::qnorm((0.75 * n[i] - 0.125) / (n[i] + 0.25))); conv[i] <- "Wan 2014 (IQR)"
-  i <- st %in% "median_range" & n > 0
+  i <- st %in% "median_range" & !is.na(n) & n > 1
   mean[i] <- (v2[i] + 2 * v1[i] + v3[i]) / 4
   sd[i] <- (v3[i] - v2[i]) / (2 * stats::qnorm((n[i] - 0.375) / (n[i] + 0.25))); conv[i] <- "Wan 2014 (range)"
-  conv[is.na(mean) | is.na(sd)] <- NA_character_
+  conv[is.na(mean) | is.na(sd) | !is.finite(mean) | !is.finite(sd)] <- NA_character_
+  mean[!is.finite(mean)] <- NA_real_
+  sd[!is.finite(sd)] <- NA_real_
   data.frame(mean = mean, sd = sd, conversion = conv, stringsAsFactors = FALSE)
 }
 
@@ -98,6 +100,8 @@ to_mean_sd <- function(statistic_type, value1, value2, value3, n) {
 #' @export
 analysis_data <- function(path = ".", analysis, world = NULL) {
   proj_path <- .check_project(path)
+  schema <- get_schema(proj_path, "extraction")
+  .require_profile(schema, "quantitative", "Meta-analysis")
   analysis <- .resolve_analysis(proj_path, analysis)
   rules <- read_rules(proj_path)
   world <- world %||% load_metawoRld(proj_path, verbose = FALSE)
@@ -120,6 +124,7 @@ analysis_data <- function(path = ".", analysis, world = NULL) {
 
   # values
   for (c in c("unit", "method_unit", "timepoint", "value3")) if (!c %in% names(d)) d[[c]] <- NA
+  var_rule <- .find_variable_rule(analysis$variable, rules)
   if (binary) {
     d$events <- .to_events(d$statistic_type, d$value1, d$value2, d$sample_size)
     d$usable <- !is.na(d$events) & !is.na(d$sample_size) & d$sample_size > 0
@@ -127,13 +132,16 @@ analysis_data <- function(path = ".", analysis, world = NULL) {
     d$conversion <- NA_character_
   } else {
     ms <- to_mean_sd(d$statistic_type, d$value1, d$value2, d$value3, d$sample_size)
-    target <- rules$variables[[analysis$variable]]$unit
+    target <- var_rule$unit
     unit <- ifelse(is.na(d$unit) | d$unit == "", d$method_unit, d$unit)
-    factor <- .unit_factor(unit, target, rules$variables[[analysis$variable]]$convert)
+    require_unit <- analysis$measure %in% c("MD", "MN") && !is.null(target) && nzchar(target)
+    factor <- .unit_factor(unit, target, var_rule$convert, require_unit = require_unit)
     d$mean <- ms$mean * factor; d$sd <- ms$sd * factor; d$conversion <- ms$conversion
     d$usable <- !is.na(d$mean) & !is.na(d$sd) & d$sd > 0 & !is.na(d$sample_size) & d$sample_size > 1
     d$why <- ifelse(d$usable, NA,
-                    ifelse(is.na(factor), paste0("unit '", unit, "' cannot be converted to '", target, "'"),
+                    ifelse(is.na(factor),
+                           ifelse(is.na(unit) | !nzchar(unit), paste0("missing unit (expected '", target, "')"),
+                                  paste0("unit '", unit, "' cannot be converted to '", target, "'")),
                            ifelse(is.na(ms$conversion), paste0("'", d$statistic_type, "' without the values needed for a mean and SD"),
                                   "missing or invalid SD or sample size")))
   }
@@ -152,13 +160,17 @@ analysis_data <- function(path = ".", analysis, world = NULL) {
     gdf <- .groups_df(meta$groups)
     mem <- group_memberships(meta$groups, rules)
     tps <- unique(ifelse(is.na(ds$timepoint), "", ds$timepoint))
+    usable_tps <- unique(ifelse(is.na(ds$timepoint[ds$usable]), "", ds$timepoint[ds$usable]))
     picked <- NULL; reason <- NULL
     for (tp in tps) {
       dt <- ds[ifelse(is.na(ds$timepoint), "", ds$timepoint) == tp & ds$usable, , drop = FALSE]
+      dt_n <- if (nrow(dt)) {
+        tapply(dt$sample_size, dt$group_id, function(x) suppressWarnings(as.numeric(x[1])))
+      } else NULL
       found <- list()
       for (as in arm_sets) {
         arms <- lapply(as$cats, function(cg) {
-          sel <- .select_level(gdf, mem$group_id[mem$category == cg], unique(dt$group_id), analysis$levels)
+          sel <- .select_level(gdf, mem$group_id[mem$category == cg], unique(dt$group_id), analysis$levels, dt_n = dt_n)
           if (length(sel$units)) return(.arm_rows(dt, sel$units))
           part <- intersect(unlist(lapply(sel$missing, function(g) .descendants(gdf, g))), dt$group_id)
           if (length(part)) {
@@ -196,13 +208,19 @@ analysis_data <- function(path = ".", analysis, world = NULL) {
       next
     }
     k <- length(picked$found)
+    multi_tp_note <- if (is.na(analysis$timepoint) && length(usable_tps) > 1L) {
+      paste0("multiple timepoints (", paste(usable_tps[nzchar(usable_tps)], collapse = ", "), "); used ", if (nzchar(picked$tp)) picked$tp else "(empty)")
+    } else NA_character_
     for (f in picked$found) {
       combined <- lapply(f$arms, function(arm) .combine_groups(arm$rows, binary))
       shared <- two && k > 1
+      ambig <- unlist(lapply(f$arms, `[[`, "ambiguous"))
       notes <- c(vapply(seq_along(f$arms), function(j) {
         h <- f$arms[[j]]$how
         if (identical(h, "reported")) NA_character_ else paste0(f$cats[j], ": ", h)
       }, character(1)),
+      if (length(ambig)) paste0("multiple rows for group: ", paste(ambig, collapse = ", ")),
+      multi_tp_note,
       if (shared) paste0(f$cats[2], " group shared by ", k, " subgroups: its n is split ", k, " ways"))
       row <- list(study_id = sid, label = .study_label(meta, sid), year = suppressWarnings(as.integer(.val(meta$year, NA))),
                   subgroup = f$subgroup, timepoint = picked$tp,
@@ -270,7 +288,15 @@ run_meta_analysis <- function(path = ".", analysis, world = NULL) {
       PLO = metafor::escalc("PLO", xi = dat$events, ni = dat$n, add = 0.5, to = "only0")
     )
     dat$yi <- as.numeric(es$yi); dat$vi <- as.numeric(es$vi)
-    dat <- dat[!is.na(dat$yi) & !is.na(dat$vi), , drop = FALSE]
+    bad_es <- is.na(dat$yi) | is.na(dat$vi) | !is.finite(dat$yi) | !is.finite(dat$vi)
+    if (any(bad_es)) {
+      dropped <- unique(dat$study_id[bad_es])
+      ad$excluded <- dplyr::bind_rows(ad$excluded, dplyr::tibble(
+        study_id = dropped,
+        reason = paste0("effect size (", m, ") could not be computed (check non-positive means or counts > n)")
+      ))
+      dat <- dat[!bad_es, , drop = FALSE]
+    }
   } else {
     dat$yi <- numeric(0); dat$vi <- numeric(0)
   }
@@ -291,13 +317,15 @@ run_meta_analysis <- function(path = ".", analysis, world = NULL) {
     by_year <- order(dat$year, dat$label)
     cm <- metafor::cumul(model, order = by_year)
     dat_c <- dat[by_year, , drop = FALSE]
-    cdf <- data.frame(year = dat_c$year, k = seq_len(nrow(dat_c)), estimate = tf(cm$estimate), ci_lb = tf(cm$ci.lb), ci_ub = tf(cm$ci.ub))
+    k_uniq <- vapply(seq_len(nrow(dat_c)), function(r) length(unique(dat_c$study_id[seq_len(r)])), integer(1))
+    cdf <- data.frame(year = dat_c$year, k = k_uniq, estimate = tf(cm$estimate), ci_lb = tf(cm$ci.lb), ci_ub = tf(cm$ci.ub))
     cdf[!duplicated(cdf$year, fromLast = TRUE) & !is.na(cdf$year), , drop = FALSE]
   } else data.frame(year = integer(0), k = integer(0), estimate = numeric(0), ci_lb = numeric(0), ci_ub = numeric(0))
+  var_rule <- .find_variable_rule(analysis$variable, read_rules(proj_path))
   structure(list(analysis = analysis, data = dplyr::as_tibble(dat), excluded = ad$excluded,
                  selection = ad$selection, subgroups = sg$table, subgroup_test = sg$test,
                  model = model, summary = summ, cumulative = cumulative,
-                 unit = read_rules(proj_path)$variables[[analysis$variable]]$unit %||% ""),
+                 unit = var_rule$unit %||% ""),
             class = "metawoRld_meta")
 }
 
@@ -458,7 +486,7 @@ plot_variable <- function(path = ".", variable, world = NULL) {
   graphics::segments(d$lo, rev(seq_len(n)), d$hi, rev(seq_len(n)), col = col, lwd = 1.5)
   graphics::axis(2, at = rev(seq_len(n)), labels = d$row_label, las = 1, cex.axis = 0.8, tick = FALSE)
   graphics::abline(h = which(diff(as.integer(factor(rev(d$study_id), levels = unique(rev(d$study_id))))) != 0) + 0.5, col = "grey85")
-  graphics::legend("bottom", inset = c(0, 1), xpd = NA, horiz = TRUE, legend = c(cats, "mean (SD/SE/CI)", "median (IQR/range)"),
+  graphics::legend("bottom", inset = c(0, 1), xpd = NA, horiz = TRUE, legend = c(cats, "mean (+/- SD/CI)", "median (IQR/range)"),
                    col = c(pal, "grey30", "grey30"), pch = c(rep(19, length(cats)), 19, 15), lty = c(rep(1, length(cats)), NA, NA),
                    bty = "n", cex = 0.8)
   invisible(d)
@@ -496,10 +524,11 @@ plot_variable <- function(path = ".", variable, world = NULL) {
   ev
 }
 
-.unit_factor <- function(unit, target, convert) {
+.unit_factor <- function(unit, target, convert, require_unit = FALSE) {
   if (is.null(target) || !nzchar(target)) return(rep(1, length(unit)))
   vapply(unit, function(u) {
-    if (is.na(u) || !nzchar(u) || tolower(u) == tolower(target)) return(1)
+    if (is.na(u) || !nzchar(u)) return(if (require_unit) NA_real_ else 1)
+    if (tolower(u) == tolower(target)) return(1)
     idx <- match(tolower(u), tolower(names(convert)))
     if (is.na(idx)) NA_real_ else as.numeric(convert[[idx]])
   }, numeric(1), USE.NAMES = FALSE)
@@ -534,18 +563,19 @@ plot_variable <- function(path = ".", variable, world = NULL) {
   a_name <- analysis$name
   a_measure <- analysis$measure
   f <- function(x) formatC(x, digits = 2, format = "f")
+  n_studies <- length(unique(dat$study_id))
   n_part <- if (analysis$measure %in% .measures_two) sum(dat$n1 + dat$n2) else sum(dat$n)
   latest <- if (nrow(dat)) suppressWarnings(max(dat$year, na.rm = TRUE)) else NA_integer_
   if (!is.finite(latest)) latest <- NA_integer_
   if (is.null(model)) {
     est <- if (nrow(dat) == 1) paste0(f(tf(dat$yi)), " [", f(tf(dat$yi - 1.96 * sqrt(dat$vi))), ", ", f(tf(dat$yi + 1.96 * sqrt(dat$vi))), "] (single study)") else "No studies yet"
-    return(dplyr::tibble(analysis = a_name, measure = a_measure, studies = nrow(dat), participants = n_part,
+    return(dplyr::tibble(analysis = a_name, measure = a_measure, studies = n_studies, participants = n_part,
                          estimate = est, I2 = NA_character_, prediction_interval = NA_character_, latest_study = latest,
                          est = NA_real_, ci_lb = NA_real_, ci_ub = NA_real_, pval = NA_real_))
   }
   pr <- stats::predict(model, transf = tf)
   dplyr::tibble(
-    analysis = a_name, measure = a_measure, studies = model$k, participants = n_part,
+    analysis = a_name, measure = a_measure, studies = n_studies, participants = n_part,
     estimate = paste0(f(pr$pred), " [", f(pr$ci.lb), ", ", f(pr$ci.ub), "]"),
     I2 = paste0(formatC(model$I2, digits = 0, format = "f"), "%"),
     prediction_interval = paste0("[", f(pr$pi.lb), ", ", f(pr$pi.ub), "]"),
@@ -561,16 +591,25 @@ plot_variable <- function(path = ".", variable, world = NULL) {
   d <- d[!is.na(key) & tolower(key) == tolower(variable), , drop = FALSE]
   d <- d[d$statistic_type %in% c("mean_sd", "mean_se", "mean_ci95", "median_iqr", "median_range", "geometric_mean_sd"), , drop = FALSE]
   if (!nrow(d)) return(d)
-  for (c in c("unit", "method_unit", "timepoint", "value2", "value3", "group_name")) if (!c %in% names(d)) d[[c]] <- NA
+  for (c in c("unit", "method_unit", "timepoint", "value2", "value3", "group_name", "sample_size")) if (!c %in% names(d)) d[[c]] <- NA
   unit <- ifelse(is.na(d$unit) | d$unit == "", d$method_unit, d$unit)
-  target <- rules$variables[[variable]]$unit
-  factor <- .unit_factor(unit, target, rules$variables[[variable]]$convert)
+  var_rule <- .find_variable_rule(variable, rules)
+  target <- var_rule$unit
+  factor <- .unit_factor(unit, target, var_rule$convert)
   keep <- !is.na(factor)
   d <- d[keep, , drop = FALSE]; factor <- factor[keep]; unit <- unit[keep]
   d$v1 <- d$value1 * factor
-  sym <- d$statistic_type %in% c("mean_sd", "mean_se", "geometric_mean_sd")
-  d$lo <- ifelse(sym, d$value1 - d$value2, d$value2) * factor
-  d$hi <- ifelse(sym, d$value1 + d$value2, d$value3) * factor
+  # Convert mean_se to SD when sample_size is available so spread bars are comparable;
+  # plot geometric_mean_sd multiplicatively (GM / GSD to GM * GSD) rather than linearly.
+  spread <- d$value2
+  is_se <- d$statistic_type == "mean_se" & !is.na(d$sample_size) & d$sample_size > 0
+  spread[is_se] <- spread[is_se] * sqrt(d$sample_size[is_se])
+  is_gm <- d$statistic_type == "geometric_mean_sd"
+  sym <- d$statistic_type %in% c("mean_sd", "mean_se")
+  d$lo <- ifelse(is_gm, ifelse(!is.na(spread) & spread >= 1, d$value1 / spread, NA_real_),
+                 ifelse(sym, d$value1 - spread, d$value2)) * factor
+  d$hi <- ifelse(is_gm, ifelse(!is.na(spread) & spread >= 1, d$value1 * spread, NA_real_),
+                 ifelse(sym, d$value1 + spread, d$value3)) * factor
   d$category_lab <- "Other"
   for (sid in unique(d$study_id)) {
     gc <- group_category(world$studies_metadata[[sid]]$groups, rules)

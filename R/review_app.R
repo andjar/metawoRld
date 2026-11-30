@@ -46,11 +46,9 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
 # UI of the review module. `standalone`: a full page, else a panel.
 .review_ui <- function(id, proj_path, reviewer = NULL, standalone = TRUE) {
   ns <- shiny::NS(id)
-  schema <- get_schema(proj_path, "extraction")
-  stat_types <- unlist(schema$data_points$`_items`$statistic_type$`_values`) %||% character(0)
   sidebar <- bslib::sidebar(
       width = 300,
-      shiny::textInput(ns("reviewer"), "Reviewer", reviewer %||% getOption("metawoRld.reviewer", "")),
+      shiny::textInput(ns("reviewer"), "Reviewer", reviewer %||% getOption("metawoRld.person", getOption("metawoRld.reviewer", ""))),
       shiny::checkboxGroupInput(ns("status_filter"), "Show",
                                 c("Unverified" = "unverified", "Changed since review" = "changed",
                                   "Verified" = "verified", "Rejected" = "rejected"),
@@ -78,25 +76,7 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
           shiny::uiOutput(ns("dp_source")),
           shiny::uiOutput(ns("dp_map")),
           shiny::hr(),
-          bslib::layout_columns(
-            col_widths = c(4, 4, 4),
-            shiny::textInput(ns("f_variable_name"), "Variable"),
-            shiny::selectInput(ns("f_group_id"), "Group", choices = NULL),
-            shiny::textInput(ns("f_timepoint"), "Timepoint")
-          ),
-          bslib::layout_columns(
-            col_widths = c(4, 4, 4),
-            shiny::selectInput(ns("f_statistic_type"), "Statistic", choices = stat_types),
-            shiny::numericInput(ns("f_sample_size"), "n", NA),
-            shiny::textInput(ns("f_unit"), "Unit (if not the method's)")
-          ),
-          bslib::layout_columns(
-            col_widths = c(3, 3, 3, 3),
-            shiny::numericInput(ns("f_value1"), "value1", NA),
-            shiny::numericInput(ns("f_value2"), "value2", NA),
-            shiny::numericInput(ns("f_value3"), "value3", NA),
-            shiny::textInput(ns("f_p_value"), "p-value")
-          ),
+          shiny::uiOutput(ns("dp_fields")),
           shiny::textInput(ns("note"), "Note (optional; e.g. reason for rejection)", width = "100%"),
           shiny::div(
             class = "d-flex gap-2 flex-wrap",
@@ -119,38 +99,97 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
   }
 }
 
-# Server of the review module. `refresh`: optional reactive; when it
-# changes (e.g. after a submission was accepted), studies are re-read.
+# Editable data-point fields derived from the form schema.
+.review_editable_fields <- function(schema) {
+  items <- schema$data_points$`_items`
+  if (is.null(items)) return(character(0))
+  setdiff(.schema_fields(items), .hash_exclude_fields(schema))
+}
+
+.review_field_input <- function(ns, f, node, val, meta) {
+  id <- ns(paste0("f_", f))
+  lab <- tools::toTitleCase(gsub("_", " ", f))
+  type <- node$`_type` %||% "string"
+  ref <- node$`_ref`
+  if (!is.null(ref)) {
+    parts <- strsplit(ref, ".", fixed = TRUE)[[1]]
+    objs <- if (length(parts) == 2) meta[[parts[1]]] else NULL
+    id_field <- if (length(parts) == 2) parts[2] else ""
+    nm_map <- .lookup_field(objs, id_field, "name")
+    ids <- .ids_in(objs, id_field)
+    allow <- as.character(unlist(node$`_ref_allow`))
+    all_ids <- unique(c(ids, allow))
+    labels <- vapply(all_ids, function(x) if (x %in% names(nm_map) && nzchar(nm_map[[x]])) paste0(x, ": ", nm_map[[x]]) else x, character(1))
+    choices <- rlang::set_names(all_ids, labels)
+    if (!.is_required(node)) choices <- c("(none)" = "", choices)
+    return(shiny::selectInput(id, lab, choices = choices, selected = .val(val)))
+  }
+  switch(
+    type,
+    enum = {
+      vals <- as.character(unlist(node$`_values`))
+      choices <- if (.is_required(node)) vals else c("(none)" = "", vals)
+      shiny::selectInput(id, lab, choices = choices, selected = .val(val))
+    },
+    integer = , number = shiny::numericInput(id, lab, if (is.null(val) || length(val) == 0 || is.na(val[[1]])) NA else as.numeric(val[[1]])),
+    boolean = shiny::checkboxInput(id, lab, isTRUE(val[[1]])),
+    shiny::textInput(id, lab, value = .val(val))
+  )
+}
+
+# Server of the review module. `proj_path` may be a path string or a reactive.
+# `refresh`: optional reactive; when it changes, studies and schema are re-read.
 .review_server <- function(id, proj_path, fulltext_dir = NULL, refresh = NULL) {
-  schema <- get_schema(proj_path, "extraction")
-  if (is.null(fulltext_dir) && fs::dir_exists(fs::path(proj_path, "fulltext"))) fulltext_dir <- fs::path(proj_path, "fulltext")
-  ft_prefix <- paste0("fulltext_", substr(rlang::hash(proj_path), 1, 8))
-  if (!is.null(fulltext_dir)) shiny::addResourcePath(ft_prefix, fulltext_dir)
+  get_proj <- if (shiny::is.reactive(proj_path)) proj_path else function() proj_path
   shiny::moduleServer(id, function(input, output, session) {
-    rules <- shiny::reactiveVal(read_rules(proj_path))
+    schema_r <- shiny::reactiveVal(NULL)
+    rules <- shiny::reactiveVal(NULL)
     store <- shiny::reactiveValues()
     current <- shiny::reactiveVal(NULL)    # list(study_id, measurement_id)
+    ft_info <- shiny::reactiveVal(list(dir = NULL, prefix = NULL))
 
-    load_one <- function(id) {
-      dir <- .study_dir(proj_path, id)
-      s <- tryCatch(.read_study_dir(dir, schema), error = function(e) NULL)
+    resolve_fulltext <- function(p) {
+      ft <- fulltext_dir
+      if (is.null(ft) && fs::dir_exists(fs::path(p, "fulltext"))) ft <- fs::path(p, "fulltext")
+      if (!is.null(ft) && fs::dir_exists(ft)) {
+        pref <- paste0("fulltext_", substr(rlang::hash(ft), 1, 8))
+        shiny::addResourcePath(pref, ft)
+        ft_info(list(dir = ft, prefix = pref))
+      } else {
+        ft_info(list(dir = NULL, prefix = NULL))
+      }
+    }
+
+    load_one <- function(id, p = shiny::isolate(get_proj()), sch = shiny::isolate(schema_r()), rls = shiny::isolate(rules())) {
+      dir <- .study_dir(p, id)
+      s <- tryCatch(.read_study_dir(dir, sch), error = function(e) NULL)
       if (is.null(s)) return(NULL)
       d <- as.data.frame(s$data)
       if (!nrow(d)) return(NULL)
       list(
         meta = s$metadata, data = d,
-        status = .status_for(s$data, .read_verification(dir), schema),
-        flags = .check_study_values(s$data, s$metadata, shiny::isolate(rules()))
+        status = .status_for(s$data, .read_verification(dir), sch),
+        flags = .check_study_values(s$data, s$metadata, rls, schema = sch)
       )
     }
     reload_all <- function() {
-      rules(read_rules(proj_path))
-      for (id in list_studies(proj_path)) store[[id]] <- load_one(id)
-      ids <- shiny::isolate(names(shiny::reactiveValuesToList(store)))
+      p <- shiny::isolate(get_proj())
+      if (is.null(p) || !nzchar(p)) return()
+      sch <- get_schema(p, "extraction")
+      rls <- read_rules(p)
+      schema_r(sch)
+      rules(rls)
+      resolve_fulltext(p)
+      live_ids <- list_studies(p)
+      old_ids <- shiny::isolate(names(shiny::reactiveValuesToList(store)))
+      for (gone in setdiff(old_ids, live_ids)) store[[gone]] <- NULL
+      for (sid in live_ids) store[[sid]] <- load_one(sid, p, sch, rls)
+      valid_ids <- live_ids[vapply(live_ids, function(i) !is.null(shiny::isolate(store[[i]])), logical(1))]
       shiny::updateSelectInput(session, "study_filter", choices = c("All studies" = "", rlang::set_names(
-        ids, vapply(ids, function(i) .short_title(shiny::isolate(store[[i]]$meta), i), character(1)))))
+        valid_ids, vapply(valid_ids, function(i) .short_title(shiny::isolate(store[[i]]$meta), i), character(1)))))
     }
     reload_all()
+    if (shiny::is.reactive(proj_path)) shiny::observeEvent(proj_path(), { current(NULL); reload_all() }, ignoreInit = TRUE)
     if (!is.null(refresh)) shiny::observeEvent(refresh(), reload_all(), ignoreInit = TRUE)
 
     all_points <- shiny::reactive({
@@ -161,12 +200,14 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
         d <- s$data
         groups <- .lookup_field(s$meta$groups, "group_id", "name")
         fl <- s$flags
+        var_col <- if ("variable_name" %in% names(d)) as.character(d$variable_name) else rep("", nrow(d))
+        grp_col <- if ("group_id" %in% names(d)) unname(groups[as.character(d$group_id)]) %||% rep(NA_character_, nrow(d)) else rep(NA_character_, nrow(d))
         dplyr::tibble(
           study_id = id,
           label = .study_label(s$meta, id),
           measurement_id = as.character(d$measurement_id),
-          variable = as.character(d$variable_name),
-          group = unname(groups[as.character(d$group_id)]) %||% NA_character_,
+          variable = var_col,
+          group = grp_col,
           status = s$status$status,
           n_error = vapply(d$measurement_id, function(m) sum(fl$measurement_id == m & fl$severity == "error"), integer(1)),
           n_warning = vapply(d$measurement_id, function(m) sum(fl$measurement_id == m & fl$severity == "warning"), integer(1))
@@ -247,33 +288,43 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
            flags = s$flags[s$flags$measurement_id == k$measurement_id, , drop = FALSE])
     })
 
-    # fill the form
+    # Render schema-driven edit controls for the current data point.
+    output$dp_fields <- shiny::renderUI({
+      c <- cur(); sch <- schema_r()
+      shiny::req(sch)
+      items <- sch$data_points$`_items`
+      flds <- .review_editable_fields(sch)
+      if (!length(flds)) return(NULL)
+      inputs <- lapply(flds, function(f) {
+        val <- if (f %in% names(c$row)) c$row[[f]] else NA
+        .review_field_input(session$ns, f, items[[f]], val, c$meta)
+      })
+      # Lay out in rows of 3 columns.
+      rows <- split(inputs, ceiling(seq_along(inputs) / 3))
+      shiny::tagList(lapply(rows, function(r) {
+        w <- rep(4L, length(r))
+        do.call(bslib::layout_columns, c(list(col_widths = w), r))
+      }))
+    })
+
     shiny::observeEvent(cur(), {
-      c <- cur(); r <- c$row
-      g <- .lookup_field(c$meta$groups, "group_id", "name")
-      shiny::updateSelectInput(session, "f_group_id", choices = rlang::set_names(names(g), paste0(names(g), ": ", g)), selected = .val(r$group_id))
-      shiny::updateTextInput(session, "f_variable_name", value = .val(r$variable_name))
-      shiny::updateTextInput(session, "f_timepoint", value = .val(r$timepoint))
-      shiny::updateSelectInput(session, "f_statistic_type", selected = .val(r$statistic_type))
-      shiny::updateTextInput(session, "f_unit", value = .val(r$unit))
-      shiny::updateTextInput(session, "f_p_value", value = .val(r$p_value))
-      for (f in c("sample_size", "value1", "value2", "value3")) {
-        shiny::updateNumericInput(session, paste0("f_", f), value = if (f %in% names(r)) r[[f]] else NA)
-      }
       shiny::updateTextInput(session, "note", value = "")
     })
 
     form <- shiny::reactive({
-      list(variable_name = input$f_variable_name, group_id = input$f_group_id, timepoint = input$f_timepoint,
-           statistic_type = input$f_statistic_type, sample_size = input$f_sample_size, unit = input$f_unit,
-           value1 = input$f_value1, value2 = input$f_value2, value3 = input$f_value3, p_value = input$f_p_value)
+      sch <- schema_r()
+      shiny::req(sch)
+      flds <- .review_editable_fields(sch)
+      stats::setNames(lapply(flds, function(f) input[[paste0("f_", f)]]), flds)
     })
     changed_fields <- shiny::reactive({
       r <- cur()$row
       f <- form()
       names(f)[vapply(names(f), function(n) {
-        old <- if (n %in% names(r)) r[[n]] else NA
         new <- f[[n]]
+        # Unrendered/unbound inputs are NULL; ignore them until initialized.
+        if (is.null(new)) return(FALSE)
+        old <- if (n %in% names(r)) r[[n]] else NA
         norm <- function(x) if (is.null(x) || length(x) == 0 || is.na(x) || identical(x, "")) "" else if (is.numeric(x)) format(x, digits = 15) else as.character(x)
         !identical(norm(old), norm(new))
       }, logical(1))]
@@ -298,7 +349,16 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
     })
 
     output$dp_summary <- shiny::renderUI({
-      c <- cur(); r <- c$row
+      c <- cur(); r <- c$row; sch <- schema_r()
+      if (!is.null(sch) && !.has_profile(sch, "quantitative")) {
+        flds <- .review_editable_fields(sch)
+        pairs <- vapply(flds, function(f) {
+          v <- if (f %in% names(r)) .val(r[[f]]) else ""
+          if (!nzchar(v)) "" else paste0("<b>", htmltools::htmlEscape(f), ":</b> ", htmltools::htmlEscape(v))
+        }, character(1))
+        pairs <- pairs[nzchar(pairs)]
+        return(shiny::div(class = "dp-summary", shiny::p(class = "mb-1", shiny::HTML(paste(pairs, collapse = " &middot; ")))))
+      }
       g <- .find_obj(c$meta$groups, "group_id", .val(r$group_id))
       m <- .find_obj(c$meta$methods, "method_id", .val(r$method_id))
       unit <- .val(r$unit); if (!nzchar(unit)) unit <- .val(m$unit)
@@ -319,7 +379,7 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
           if (nzchar(.val(r$p_value))) paste0("p = ", htmltools::htmlEscape(.val(r$p_value)),
                                                if (length(cmp)) paste0(" vs ", htmltools::htmlEscape(.val(cmp$name))) else "") else NULL,
           if (nzchar(.val(r$notes))) paste0("Notes: ", htmltools::htmlEscape(.val(r$notes))) else NULL,
-          if (!is.na(c$status$note) && nzchar(c$status$note)) paste0("Review: ", htmltools::htmlEscape(c$status$note), " (", c$status$reviewer, ")") else NULL
+          if (!is.na(c$status$note) && nzchar(c$status$note)) paste0("Review: ", htmltools::htmlEscape(c$status$note), " (", htmltools::htmlEscape(c$status$reviewer), ")") else NULL
         ), collapse = " &middot; ")))
       )
     })
@@ -357,12 +417,13 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
     })
 
     output$fulltext <- shiny::renderUI({
-      shiny::req(!is.null(fulltext_dir))
-      c <- cur()
-      files <- .find_fulltext(fulltext_dir, c$key$study_id, proj_path)
-      if (!length(files)) return(bslib::card(bslib::card_body(class = "small text-muted", "No full text found in ", fulltext_dir, " for ", c$key$study_id, ".*")))
+      fi <- ft_info()
+      shiny::req(!is.null(fi$dir))
+      c <- cur(); p <- get_proj()
+      files <- .find_fulltext(fi$dir, c$key$study_id, p)
+      if (!length(files)) return(bslib::card(bslib::card_body(class = "small text-muted", "No full text found in ", fi$dir, " for ", c$key$study_id, ".*")))
       page <- .num(c$row$source_page)
-      src <- paste0(ft_prefix, "/", utils::URLencode(fs::path_file(files[1]), reserved = TRUE),
+      src <- paste0(fi$prefix, "/", utils::URLencode(fs::path_file(files[1]), reserved = TRUE),
                     if (grepl("\\.pdf$", files[1], ignore.case = TRUE) && !is.na(page)) paste0("#page=", page) else "")
       bslib::card(
         full_screen = TRUE,
@@ -407,20 +468,22 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
     }
 
     do_verify <- function() act(function(c, rev) {
+      p <- shiny::isolate(get_proj())
       ch <- shiny::isolate(changed_fields())
       note <- shiny::isolate(input$note)
       note <- if (nzchar(note)) note else NULL
       if (length(ch)) {
         f <- shiny::isolate(form())[ch]
-        do.call(update_data_point, c(list(proj_path, c$key$study_id, c$key$measurement_id), f,
+        do.call(update_data_point, c(list(p, c$key$study_id, c$key$measurement_id), f,
                                      list(verify = TRUE, reviewer = rev, note = note)))
       } else {
-        set_verification(proj_path, c$key$study_id, c$key$measurement_id, "verified", rev, note)
+        set_verification(p, c$key$study_id, c$key$measurement_id, "verified", rev, note)
       }
     })
     do_reject <- function() act(function(c, rev) {
+      p <- shiny::isolate(get_proj())
       note <- shiny::isolate(input$note)
-      set_verification(proj_path, c$key$study_id, c$key$measurement_id, "rejected", rev, if (nzchar(note)) note else NULL)
+      set_verification(p, c$key$study_id, c$key$measurement_id, "rejected", rev, if (nzchar(note)) note else NULL)
     })
     step <- function(d) {
       q <- queue()
@@ -438,13 +501,17 @@ review_values_app <- function(path = ".", fulltext_dir = NULL, reviewer = NULL) 
     })
 
     shiny::observeEvent(input$map, {
-      c <- cur()
+      c <- cur(); p <- shiny::isolate(get_proj())
       to <- trimws(input$map_to %||% "")
       shiny::req(nzchar(to))
-      res <- tryCatch(add_variable_synonym(proj_path, .val(c$row$variable_name), to), error = function(e) e)
+      res <- tryCatch(add_variable_synonym(p, .val(c$row$variable_name), to), error = function(e) e)
       if (inherits(res, "error")) return(shiny::showNotification(conditionMessage(res), type = "error"))
-      rules(read_rules(proj_path))
-      for (id in names(shiny::reactiveValuesToList(store))) store[[id]] <- load_one(id)
+      rls <- read_rules(p)
+      rules(rls)
+      sch <- shiny::isolate(schema_r())
+      for (id in names(shiny::reactiveValuesToList(store))) {
+        if (!is.null(shiny::isolate(store[[id]]))) store[[id]] <- load_one(id, p, sch, rls)
+      }
       shiny::showNotification(paste0("'", .val(c$row$variable_name), "' mapped to '", to, "' in _rules.yml."))
     })
   })

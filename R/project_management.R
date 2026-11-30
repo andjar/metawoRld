@@ -135,7 +135,7 @@ create_metawoRld <- function(path,
         .git(proj_path, c("init", "-q"))
         commit_project(proj_path, "Create metawoRld project")
       } else {
-        git2r::init(proj_path)
+        rlang::warn("Git is not installed; skipping repository initialization.")
       }
     }, error = function(e) rlang::warn(paste("Could not initialise Git repository:", conditionMessage(e))))
   }

@@ -179,4 +179,24 @@ test_that("add_group_fact adds an optional field and bumps the minor version", {
   expect_error(add_group_fact(p, "onset", NULL, "again"), "already have")
   expect_error(add_group_fact(p, "no", NULL, "x"), "TRUE/FALSE")
   expect_equal(add_group_fact(p, "severity", NULL, "Free text."), "1.2.0")
+  expect_true(isTRUE(get_schema(p)$metadata$groups$`_items`$severity$`_fact`))
+
+  # Handles quoted versions and inline comments safely
+  f <- file.path(p, "forms", "extraction.yml")
+  txt <- readLines(f)
+  txt <- sub("version: 1.2.0", 'version: "1.2.0" # comment', txt, fixed = TRUE)
+  txt <- sub("  groups:", "  groups: # participant groups", txt, fixed = TRUE)
+  writeLines(txt, f)
+  expect_equal(add_group_fact(p, "trimester", c("T1", "T2", "T3"), "Trimester."), "1.3.0")
+})
+
+test_that("subgroup_flags handles multi-row parent data and missing measurement sample_size without crashing", {
+  p <- group_project()
+  d <- dplyr::bind_rows(
+    gencheva_data(),
+    transform(gencheva_data(), measurement_id = paste0("b", 1:4), variable_name = "Age", statistic_type = "median_iqr",
+              value1 = c(30, 29, 30, 30), value2 = c(27, 26, 27, 27), value3 = c(33, 32, 33, 33),
+              sample_size = c(NA_integer_, 50L, 31L, 6L))
+  )
+  expect_no_error(metawoRld:::.subgroup_flags(d, gencheva_meta(), read_rules(p), get_schema(p)))
 })

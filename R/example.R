@@ -84,7 +84,7 @@ example_project <- function(path, website = TRUE) {
   add_search(path, "example-2026-11", "PubMed and journal websites",
              "interleukin-6 AND (preeclampsia OR pre-eclampsia), open-access full texts (documentation example, not a systematic search)",
              results = 6, person = "arb", date = as.Date("2026-11-13"))
-  recs <- utils::read.csv(fs::path(src, "records.csv"), colClasses = "character")
+  recs <- .read_char_csv(fs::path(src, "records.csv"), c("title", "doi", "pmid", "year", "journal", "authors"))
   rid <- add_records(path, recs, search = "example-2026-11")$record_id
 
   # Title/abstract screening by two people; one conflict settled by consensus

@@ -83,3 +83,47 @@ test_that("validate_world reports studies edited into an invalid state", {
   expect_equal(res$valid[res$study_id == "good2020"], TRUE)
   expect_equal(res$valid[res$study_id == "bad2020"], FALSE)
 })
+
+test_that("study.yml status excludes retracted studies from load_metawoRld and prisma_counts", {
+  p <- team_project()
+  add_records(p, data.frame(title = c("Study A", "Study B"), doi = c("10.1000/a", "10.1000/b")))
+  m1 <- example_metadata(); m1$doi <- "10.1000/a"
+  m2 <- example_metadata(); m2$doi <- "10.1000/b"
+  add_study_data(p, "inc2020", m1, example_data(), provenance = list(person = "ahj"))
+  add_study_data(p, "ret2020", m2, example_data(), provenance = list(person = "ahj"))
+  link_record(p, "10.1000/a", "inc2020")
+  link_record(p, "10.1000/b", "ret2020")
+
+  sf <- file.path(p, "data", "ret2020", "study.yml")
+  sy <- yaml::read_yaml(sf); sy$status <- "retracted"; yaml::write_yaml(sy, sf)
+  metawoRld:::.write_datapackage(p, "ret2020")
+
+  w <- suppressMessages(load_metawoRld(p))
+  expect_equal(w$studies$study_id, "inc2020")
+  w_all <- suppressMessages(load_metawoRld(p, include_status = NULL))
+  expect_setequal(w_all$studies$study_id, c("inc2020", "ret2020"))
+
+  pc <- prisma_counts(p)
+  expect_equal(pc$n[pc$stage == "Studies included"], 1L)
+  expect_equal(pc$n[pc$stage == "Reports of included studies"], 1L)
+})
+
+test_that("load_metawoRld joins inherited group facts and preserves metadata provenance for 0-row studies", {
+  p <- local_project()
+  add_group_fact(p, "onset", c("early", "late"), "Onset.")
+  m <- example_metadata()
+  m$groups <- list(
+    list(group_id = "pe", name = "PE", sample_size = 30L, category = "PE"),
+    list(group_id = "pe_early", name = "Early PE", sample_size = 15L, parent_group_id = "pe", onset = "early")
+  )
+  d <- example_data()[1, ]; d$group_id <- "pe_early"
+  add_study_data(p, "sub2020", m, d)
+  w <- suppressMessages(load_metawoRld(p))
+  expect_equal(w$studies_data$group_category, "PE")
+  expect_equal(w$studies_data$group_onset, "early")
+
+  # 0-row study keeps _metadata provenance on unchanged metadata overwrite
+  add_study_data(p, "zero2020", example_metadata(), data.frame(), provenance = list(person = "ahj", channel = "entry_form"))
+  add_study_data(p, "zero2020", example_metadata(), data.frame(), overwrite = TRUE, provenance = list(person = "kb", channel = "manual_edit"))
+  expect_equal(read_study(p, "zero2020")$provenance$person, "ahj")
+})

@@ -122,3 +122,49 @@ test_that("compare_with_accepted shows what a re-extraction would change", {
   same <- suppressMessages(submit_study(p, "smith2020", example_metadata(), example_data(), person = "kb"))
   expect_equal(nrow(compare_with_accepted(p, "smith2020", same)), 0)
 })
+
+test_that("reconcile supersedes prior accepted, keeps per-row provenance, updates reports and coerces scalar metadata", {
+  p <- team_project()
+  m0 <- example_metadata(); m0$doi <- "10.1000/old"
+  id0 <- suppressMessages(submit_study(p, "smith2020", m0, example_data(), person = "ahj"))
+  suppressMessages(accept_submission(p, "smith2020", id0, person = "ahj"))
+
+  Sys.sleep(1)
+  m1 <- example_metadata(); m1$doi <- "10.1000/old"; m1$year <- 2020L
+  m2 <- example_metadata(); m2$doi <- "10.1000/new"; m2$year <- 2021L
+  prov1 <- data.frame(measurement_id = c("_metadata", "dp1", "dp2", "dp3"), model = c("m0", "gpt-4o", "claude-3", "gpt-4o"))
+  id1 <- suppressMessages(submit_study(p, "smith2020", m1, example_data(), person = "datafindr",
+                                       channel = "datafindr", provenance = prov1))
+  Sys.sleep(1)
+  id2 <- suppressMessages(submit_study(p, "smith2020", m2, example_data(), person = "kb", channel = "entry_form"))
+
+  ch <- data.frame(part = c("metadata", "metadata"), key = c("doi", "year"), field = c("doi", "year"),
+                   from = c(id2, NA), value = c(NA, "2022"), stringsAsFactors = FALSE)
+  suppressMessages(reconcile(p, "smith2020", c(id1, id2), base = id1, choices = ch, person = "ahj"))
+
+  s <- read_study(p, "smith2020")
+  expect_equal(s$metadata$year, 2022)
+  expect_equal(s$study$reports[[1]]$doi, "10.1000/new")
+  expect_equal(s$provenance$model[s$provenance$measurement_id == "dp2"], "claude-3")
+
+  subs <- list_submissions(p, "smith2020")
+  expect_equal(subs$status[subs$extraction_id == id0], "superseded")
+  expect_equal(subs$status[subs$extraction_id %in% c(id1, id2)], c("accepted", "accepted"))
+  expect_error(reconcile(p, "smith2020", c(id1, id2), person = "ahj"), "not pending")
+})
+
+test_that("list_submissions counts multiline CSV rows accurately and respects blind viewer filtering", {
+  p <- team_project()
+  d <- example_data()
+  d$notes <- c("Line 1\nLine 2\nLine 3", NA, NA)
+  id1 <- suppressMessages(submit_study(p, "smith2020", example_metadata(), d, person = "ahj", blind = TRUE))
+  Sys.sleep(1)
+  id2 <- suppressMessages(submit_study(p, "smith2020", example_metadata(), d, person = "kb", blind = TRUE))
+
+  all_s <- list_submissions(p)
+  expect_equal(all_s$n_data_points, c(3L, 3L))
+  # kb is an extractor (not arbiter/admin) so cannot see ahj's blind pending submission
+  expect_equal(list_submissions(p, viewer = "kb")$extraction_id, id2)
+  # ahj is an arbiter so sees both
+  expect_setequal(list_submissions(p, viewer = "ahj")$extraction_id, c(id1, id2))
+})

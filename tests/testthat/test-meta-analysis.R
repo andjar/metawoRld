@@ -1,6 +1,4 @@
-skip_if_not_installed("metafor")
-
-test_that("conversions to mean and SD", {
+test_that("conversions to mean and SD handle edge cases (NA and n <= 1)", {
   x <- to_mean_sd(c("mean_sd", "mean_se", "mean_ci95", "median_iqr", "median_range", "count"),
                   c(5, 5, 5, 4, 4, 1), c(1, 0.2, 4, 3, 1, NA), c(NA, NA, 6, 6, 9, NA), c(25, 25, 25, 30, 30, 30))
   expect_equal(x$sd[1:2], c(1, 1))
@@ -9,6 +7,45 @@ test_that("conversions to mean and SD", {
   expect_equal(x$sd[4], 3 / (2 * qnorm((0.75 * 30 - 0.125) / 30.25)))
   expect_equal(x$mean[5], (1 + 8 + 9) / 4)
   expect_equal(x$conversion, c("reported", "SE to SD", "CI to SD", "Wan 2014 (IQR)", "Wan 2014 (range)", NA))
+
+  # NA sample_size and n = 1 do not crash or return Inf
+  edge <- to_mean_sd(c("median_iqr", "median_range", "mean_ci95", "median_iqr"),
+                     c(4, 4, 5, 4), c(3, 1, 4, 3), c(6, 9, 6, 6), c(NA, NA, NA, 1))
+  expect_true(all(is.na(edge$mean)))
+  expect_true(all(is.na(edge$sd)))
+  expect_true(all(is.na(edge$conversion)))
+})
+
+test_that("analysis_data: case-insensitive rules, missing unit in MD/MN, and statistic fidelity ranking", {
+  p <- ma_project()
+  # Case-insensitive variable rule lookup ("il6" matches "IL6" with ng/mL -> pg/mL conversion)
+  ad_ci <- analysis_data(p, list(name = "CI test", variable = "il6", measure = "MD", compare = c("PE", "Control")))
+  expect_equal(ad_ci$data$mean1[ad_ci$data$study_id == "study-b"], 6, tolerance = 1e-8)
+
+  # Missing unit is rejected for unit-dependent MN/MD when target unit is defined
+  m_nou <- example_metadata()
+  m_nou$methods[[1]]$unit <- NULL
+  m_nou$groups[[1]]$category <- "Control"
+  d_nou <- data.frame(measurement_id = "d1", method_id = "m1", group_id = "g1", variable_name = "IL-6",
+                      sample_size = 20, statistic_type = "mean_sd", value1 = 5, value2 = 1, source = "T1")
+  add_study_data(p, "nounit2022", m_nou, d_nou)
+  ad_mn <- analysis_data(p, "IL-6 in controls")
+  expect_true("nounit2022" %in% ad_mn$excluded$study_id)
+  expect_match(ad_mn$excluded$reason[ad_mn$excluded$study_id == "nounit2022"], "missing unit")
+
+  # Statistic fidelity: directly reported mean_sd beats median_iqr even if median_iqr comes first in data.csv
+  m_two <- example_metadata()
+  m_two$groups[[1]]$category <- "Control"
+  d_two <- data.frame(
+    measurement_id = c("d1", "d2"), method_id = "m1", group_id = "g1", variable_name = "IL-6",
+    timepoint = "T3", sample_size = 20, statistic_type = c("median_iqr", "mean_sd"),
+    value1 = c(10, 12), value2 = c(8, 2), value3 = c(14, NA), source = "T1"
+  )
+  add_study_data(p, "twostat2022", m_two, d_two)
+  ad_two <- analysis_data(p, "IL-6 in controls")
+  row_two <- ad_two$data[ad_two$data$study_id == "twostat2022", ]
+  expect_equal(row_two$mean, 12)
+  expect_false(row_two$converted)
 })
 
 test_that("analysis data: categories, units, subgroup combination and exclusions", {
@@ -29,6 +66,7 @@ test_that("analysis data: categories, units, subgroup combination and exclusions
 })
 
 test_that("run_meta_analysis matches metafor and produces cumulative results", {
+  skip_if_not_installed("metafor")
   p <- ma_project()
   ma <- run_meta_analysis(p, "IL-6 PE vs control")
   ad <- analysis_data(p, "IL-6 PE vs control")$data

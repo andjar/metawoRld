@@ -51,6 +51,7 @@ list(icon = "calendar-event", color = "light", value = format(Sys.Date(), "%b %Y
 #| title: "Summary of findings"
 if (nrow(sof)) {
   tab <- sof[, c("analysis", "measure", "studies", "participants", "estimate", "I2", "prediction_interval")]
+  tab[] <- lapply(tab, function(col) htmltools::htmlEscape(ifelse(is.na(col), "", as.character(col))))
   names(tab) <- c("Meta-analysis", "Measure", "Studies", "Participants", "Pooled estimate [95% CI]", "I&sup2;", "Prediction interval")
   knitr::kable(tab, format = "html", escape = FALSE, table.attr = "class='table table-sm'")
 } else {

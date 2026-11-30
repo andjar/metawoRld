@@ -75,7 +75,7 @@ export_schemas <- function(path = ".") {
                  `x-metawoRld-form-version` = f$`_form`$version),
             .json_schema(f))
     file <- fs::path(proj_path, "forms", paste0(nm, ".schema.json"))
-    jsonlite::write_json(js, file, auto_unbox = TRUE, pretty = TRUE, null = "null")
+    jsonlite::write_json(js, file, auto_unbox = TRUE, pretty = TRUE, null = "null", na = "null")
     out <- c(out, file)
   }
   ts_file <- fs::path(proj_path, "forms", "extraction.data.tableschema.json")
@@ -140,4 +140,90 @@ table_schema <- function(form) {
     out <- c(out, .boolean_keys(x[[nm]], p))
   }
   out
+}
+
+# ---- profiles ----------------------------------------------------------------
+
+# Standard form profiles (SPEC.md section 7): each entry maps a dotted path
+# inside an extraction form to its allowed `_type` values.
+.profile_specs <- list(
+  bibliographic = list(
+    "metadata.title" = "string",
+    "metadata.authors" = "array",
+    "metadata.year" = c("integer", "number")
+  ),
+  groups = list(
+    "metadata.groups" = "array",
+    "metadata.groups._items.group_id" = "string",
+    "metadata.groups._items.name" = "string",
+    "metadata.groups._items.parent_group_id" = "string",
+    "metadata.groups._items.sample_size" = c("integer", "number")
+  ),
+  quantitative = list(
+    "data_points" = "array",
+    "data_points._items.variable_name" = "string",
+    "data_points._items.group_id" = "string",
+    "data_points._items.statistic_type" = c("enum", "string"),
+    "data_points._items.value1" = c("number", "integer"),
+    "data_points._items.value2" = c("number", "integer"),
+    "data_points._items.value3" = c("number", "integer"),
+    "data_points._items.sample_size" = c("integer", "number")
+  )
+)
+
+.schema_at <- function(schema, dotted_path) {
+  cur <- schema
+  for (part in strsplit(dotted_path, ".", fixed = TRUE)[[1]]) {
+    if (!is.list(cur) || is.null(cur[[part]])) return(NULL)
+    cur <- cur[[part]]
+  }
+  cur
+}
+
+.profile_errors_for <- function(schema, profile) {
+  spec <- .profile_specs[[profile]]
+  if (is.null(spec)) return(paste0("Unknown form profile '", profile, "'."))
+  errs <- character(0)
+  for (p in names(spec)) {
+    node <- .schema_at(schema, p)
+    allowed <- spec[[p]]
+    label <- gsub("\\._items\\.", "[].", p)
+    if (is.null(node) || is.null(node$`_type`)) {
+      errs <- c(errs, paste0("Profile '", profile, "' requires ", label, " (type: ", paste(allowed, collapse = "/"), ")."))
+    } else if (!node$`_type` %in% allowed) {
+      errs <- c(errs, paste0("Profile '", profile, "' requires ", label, " to have `_type` ", paste(allowed, collapse = "/"), ", got '", node$`_type`, "'."))
+    }
+  }
+  errs
+}
+
+# Active profiles of an extraction form: declared in `_form$profiles`, or
+# inferred backwards-compatibly from the form's fields when omitted.
+.form_profiles <- function(schema) {
+  decl <- schema$`_form`$profiles
+  if (!is.null(decl)) return(as.character(unlist(decl)))
+  names(.profile_specs)[vapply(names(.profile_specs), function(p) length(.profile_errors_for(schema, p)) == 0L, logical(1))]
+}
+
+# Check explicitly declared profiles for broken or missing required fields.
+.check_form_profiles <- function(schema) {
+  decl <- schema$`_form`$profiles
+  if (is.null(decl)) return(character(0))
+  unlist(lapply(as.character(unlist(decl)), function(p) .profile_errors_for(schema, p)), use.names = FALSE) %||% character(0)
+}
+
+.has_profile <- function(schema, profile) {
+  profile %in% .form_profiles(schema) && length(.profile_errors_for(schema, profile)) == 0L
+}
+
+.require_profile <- function(schema, profile, feature = "This feature") {
+  errs <- .profile_errors_for(schema, profile)
+  if (!profile %in% .form_profiles(schema) || length(errs)) {
+    rlang::abort(c(
+      paste0(feature, " requires the '", profile, "' profile in forms/extraction.yml."),
+      if (length(errs)) rlang::set_names(errs, rep("x", length(errs)))
+      else c("i" = paste0("Add `", profile, "` to `_form.profiles` in forms/extraction.yml."))
+    ))
+  }
+  invisible(TRUE)
 }

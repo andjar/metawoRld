@@ -55,25 +55,27 @@ sync_status <- function(path = ".") {
 #' @param message Commit message for your changes. Defaults to a summary.
 #' @param push Send your changes? Defaults to `TRUE`. Set `FALSE` to only
 #'   fetch.
+#' @param person Optional person id used as Git author fallback if Git has no
+#'   `user.email` configured.
 #' @return A list with `committed` (logical), `new_submissions` (tibble of
 #'   submissions that arrived), `pushed` (logical) and `message` (a sentence
 #'   for the user), invisibly.
 #' @export
-sync_project <- function(path = ".", message = NULL, push = TRUE) {
+sync_project <- function(path = ".", message = NULL, push = TRUE, person = getOption("metawoRld.person")) {
   proj_path <- .check_project(path)
   if (!.is_git_repo(proj_path)) rlang::abort("This project is not a Git repository; nothing to sync.")
   .ensure_gitattributes(proj_path)
   before <- list_submissions(proj_path)$extraction_id
-  committed <- commit_project(proj_path, message %||% "Update from metawoRld")
+  committed <- commit_project(proj_path, message %||% "Update from metawoRld", person = person)
   has_remote <- !is.na(sync_status(proj_path)$remote)
   pushed <- FALSE
   if (has_remote) {
     branch <- sync_status(proj_path)$branch
     .git(proj_path, c("fetch", "-q", "origin"), error = FALSE)
-    on_remote <- length(.git(proj_path, c("ls-remote", "--heads", "origin", branch), error = FALSE)) > 0
+    on_remote <- length(.git(proj_path, c("ls-remote", "--heads", "origin", shQuote(branch)), error = FALSE)) > 0
     upstream <- identical(attr(.git(proj_path, c("rev-parse", "--abbrev-ref", "@{upstream}"), error = FALSE), "status"), 0L)
-    if (on_remote && !upstream) .git(proj_path, c("branch", paste0("--set-upstream-to=origin/", branch)), error = FALSE)
-    pull <- if (on_remote) .git(proj_path, c(.git_identity(proj_path), "pull", "--no-rebase", "--no-edit"), error = FALSE)
+    if (on_remote && !upstream) .git(proj_path, c("branch", shQuote(paste0("--set-upstream-to=origin/", branch))), error = FALSE)
+    pull <- if (on_remote) .git(proj_path, c(.git_identity(proj_path, person), "pull", "--no-rebase", "--no-edit"), error = FALSE)
             else structure(character(0), status = 0L)
     if (!identical(attr(pull, "status"), 0L)) {
       conflicts <- .git(proj_path, c("diff", "--name-only", "--diff-filter=U"), error = FALSE)
@@ -90,7 +92,7 @@ sync_project <- function(path = ".", message = NULL, push = TRUE) {
     if (push) {
       ps <- .git(proj_path, c("push"), error = FALSE)
       if (!identical(attr(ps, "status"), 0L)) {
-        ps <- .git(proj_path, c("push", "--set-upstream", "origin", sync_status(proj_path)$branch), error = FALSE)
+        ps <- .git(proj_path, c("push", "--set-upstream", "origin", shQuote(sync_status(proj_path)$branch)), error = FALSE)
       }
       pushed <- identical(attr(ps, "status"), 0L)
       if (!pushed) {
@@ -111,29 +113,51 @@ sync_project <- function(path = ".", message = NULL, push = TRUE) {
   invisible(list(committed = committed, new_submissions = new, pushed = pushed, message = trimws(msg)))
 }
 
+# Known project files and directories staged by commit_project() by default.
+.project_git_paths <- c(
+  "_metawoRld.yml", "_rules.yml", "_analyses.yml", "people.yml", "searches.yml",
+  "records.csv", "screening.csv", "NEWS.md", "README.md", ".gitignore", ".gitattributes",
+  "forms", "prompts", "submissions", "data", ".github",
+  "_quarto.yml", "index.qmd", "studies.qmd", "data.qmd", "study.qmd.tmpl", "styles.css", "study"
+)
+
 #' Save (commit) the project's changes
 #'
 #' Used after actions in the metawoRld app, so the Git history reads like a
-#' log of the review. Does nothing if the project is not a Git repository or
-#' nothing changed.
+#' log of the review. By default stages only recognized metawoRld project files
+#' and tracked changes so unrelated untracked files dropped into the folder are
+#' not accidentally committed. Does nothing if the project is not a Git
+#' repository or nothing changed.
 #'
 #' @param path Project root.
 #' @param message Commit message.
+#' @param all Stage all untracked files in the repository (`git add -A`)?
+#'   Defaults to `FALSE` (only recognized metawoRld project paths and updates
+#'   to already-tracked files are staged).
+#' @param person Optional person id used as Git author fallback if Git has no
+#'   `user.email` configured.
 #' @return `TRUE` if a commit was made, invisibly.
 #' @export
-commit_project <- function(path = ".", message) {
+commit_project <- function(path = ".", message, all = FALSE, person = getOption("metawoRld.person")) {
   proj_path <- .check_project(path)
   if (!.is_git_repo(proj_path)) return(invisible(FALSE))
-  if (!length(.git(proj_path, c("status", "--porcelain"), error = FALSE))) return(invisible(FALSE))
-  .git(proj_path, c("add", "-A"))
-  .git(proj_path, c(.git_identity(proj_path), "commit", "-q", "-m", shQuote(message)))
+  if (isTRUE(all)) {
+    .git(proj_path, c("add", "-A"))
+  } else {
+    .git(proj_path, c("add", "-u"), error = FALSE)
+    present <- .project_git_paths[fs::file_exists(fs::path(proj_path, .project_git_paths))]
+    if (length(present)) .git(proj_path, c("add", "--", vapply(present, shQuote, character(1))))
+  }
+  staged <- .git(proj_path, c("diff", "--cached", "--name-only"), error = FALSE)
+  if (!length(staged) || !any(nzchar(staged))) return(invisible(FALSE))
+  .git(proj_path, c(.git_identity(proj_path, person), "commit", "-q", "-m", shQuote(message)))
   invisible(TRUE)
 }
 
 # A commit needs an author; if Git has none configured, use the metawoRld person.
-.git_identity <- function(proj_path) {
+.git_identity <- function(proj_path, person = getOption("metawoRld.person")) {
   if (length(.git(proj_path, c("config", "user.email"), error = FALSE))) return(character(0))
-  who <- getOption("metawoRld.person", "metawoRld")
+  who <- if (!is.null(person) && nzchar(person)) as.character(person)[1] else "metawoRld"
   c("-c", shQuote(paste0("user.name=", who)), "-c", shQuote(paste0("user.email=", who, "@metawoRld.invalid")))
 }
 

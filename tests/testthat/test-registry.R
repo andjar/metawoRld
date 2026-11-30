@@ -52,3 +52,20 @@ test_that("searches, records, screening and PRISMA counts", {
                           "Reports of included studies")]),
                c(3, 3, 1, 2, 1, 1, 1))
 })
+
+test_that("add_records deduplicates incoming batches and prisma_counts excludes duplicates from screened counts", {
+  p <- team_project()
+  recs <- data.frame(
+    title = c("Paper 1", "Paper 1", "Paper 2", "Paper 3"),
+    doi = c("10.1000/p1", "10.1000/p1", "10.1000/p2", "10.1000/p3"),
+    duplicate_of = c("", "", "", "10.1000/p2")
+  )
+  res <- add_records(p, recs, search = "s1")
+  expect_equal(res$new, c(TRUE, FALSE, TRUE, TRUE))
+  expect_equal(nrow(read_records(p)), 3L)
+
+  add_screening(p, c("10.1000/p1", "10.1000/p2", "10.1000/p3"), "title_abstract", "include", person = "ahj")
+  pc <- prisma_counts(p)
+  expect_equal(pc$n[pc$stage == "Duplicates removed"], 1L)
+  expect_equal(pc$n[pc$stage == "Records screened (title/abstract)"], 2L)
+})

@@ -72,10 +72,10 @@ validate_against_schema <- function(data, schema, path = "root", strict = FALSE)
       }), use.names = FALSE) %||% character(0)
     },
     string = if (!.is_scalar(x, is.character)) paste0(path, ": expected a string but got ", .describe(x), "."),
-    integer = if (!.is_scalar(x, is.numeric) || !isTRUE(all.equal(x, round(x)))) {
+    integer = if (!.is_scalar(x, is.numeric) || !is.finite(x) || abs(x - round(x)) > 1e-8) {
       paste0(path, ": expected an integer but got ", .describe(x), ".")
     },
-    number = if (!.is_scalar(x, is.numeric)) paste0(path, ": expected a number but got ", .describe(x), "."),
+    number = if (!.is_scalar(x, is.numeric) || !is.finite(x)) paste0(path, ": expected a number but got ", .describe(x), "."),
     boolean = if (!.is_scalar(x, is.logical)) paste0(path, ": expected TRUE/FALSE but got ", .describe(x), "."),
     enum = {
       values <- unlist(node$`_values`)
@@ -242,6 +242,65 @@ schema_col_types <- function(schema, columns = NULL) {
   if (length(x) == 1 && is.na(x)) return(NULL)
   if (is.factor(x)) x <- as.character(x)
   x
+}
+
+.default_hash_exclude <- c("measurement_id", "source", "source_page", "source_quote", "notes")
+
+# Data-point fields excluded from value hashes (SPEC.md section 7 & 10):
+# reads `_hash: false` annotations from the form, falling back to the legacy
+# default set when a form does not declare `_hash` anywhere.
+.hash_exclude_fields <- function(schema) {
+  items <- if (is.list(schema)) schema$data_points$`_items` else NULL
+  if (is.null(items)) return(.default_hash_exclude)
+  fields <- .schema_fields(items)
+  has_annot <- any(vapply(fields, function(f) !is.null(items[[f]]$`_hash`), logical(1)))
+  if (!has_annot) return(.default_hash_exclude)
+  excluded <- fields[vapply(fields, function(f) isFALSE(items[[f]]$`_hash`), logical(1))]
+  unique(c("measurement_id", excluded))
+}
+
+# Validate uniqueness of measurement_id and referenced metadata array ids.
+.validate_unique_ids <- function(metadata, data, schema) {
+  errs <- character(0)
+  if (.n_rows(data) > 0) {
+    df <- if (is.data.frame(data)) data else .rows_to_df(data)
+    if ("measurement_id" %in% names(df)) {
+      mids <- as.character(df$measurement_id)
+      ok_mids <- mids[!is.na(mids) & nzchar(mids)]
+      bad_fmt <- unique(ok_mids[!grepl("^[A-Za-z0-9_.-]+$", ok_mids)])
+      if (length(bad_fmt)) {
+        errs <- c(errs, paste0("data_points.measurement_id: invalid id(s) ", paste0("'", bad_fmt, "'", collapse = ", "),
+                               " (use letters, digits, '.', '_' or '-')."))
+      }
+      dups <- unique(ok_mids[duplicated(ok_mids)])
+      if (length(dups)) {
+        errs <- c(errs, paste0("data_points.measurement_id: duplicate id(s): ", paste0("'", dups, "'", collapse = ", "), "."))
+      }
+    }
+  }
+  refs <- schema_refs(schema)
+  targets <- unique(refs[, c("array", "id_field"), drop = FALSE])
+  for (std in list(c("groups", "group_id"), c("methods", "method_id"))) {
+    if (!is.null(metadata[[std[1]]]) && !(std[1] %in% targets$array & std[2] %in% targets$id_field)) {
+      targets <- rbind(targets, data.frame(array = std[1], id_field = std[2], stringsAsFactors = FALSE))
+    }
+  }
+  for (i in seq_len(nrow(targets))) {
+    arr <- targets$array[i]; idf <- targets$id_field[i]
+    objs <- metadata[[arr]]
+    if (is.null(objs) || !length(objs)) next
+    raw <- if (is.data.frame(objs)) objs[[idf]] else vapply(objs, function(o) {
+      v <- if (is.list(o)) o[[idf]] else NULL
+      if (is.null(v) || length(v) != 1) NA_character_ else as.character(v)
+    }, character(1))
+    raw <- as.character(raw)
+    raw <- raw[!is.na(raw) & nzchar(raw)]
+    dups <- unique(raw[duplicated(raw)])
+    if (length(dups)) {
+      errs <- c(errs, paste0("metadata.", arr, "[].", idf, ": duplicate id(s): ", paste0("'", dups, "'", collapse = ", "), "."))
+    }
+  }
+  errs
 }
 
 .check_project <- function(path) {

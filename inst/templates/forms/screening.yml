@@ -13,10 +13,10 @@ _description: "Screening decision for one study based on its title and abstract.
 decision:
   _type: enum
   _description: >-
-    Include: the study likely meets all inclusion criteria and no exclusion criteria.
-    Exclude: the study clearly meets an exclusion criterion or fails an inclusion criterion.
-    Needs manual review: the title/abstract does not allow a confident decision.
-  _values: [Include, Exclude, Needs manual review]
+    include: the study likely meets all inclusion criteria and no exclusion criteria.
+    exclude: the study clearly meets an exclusion criterion or fails an inclusion criterion.
+    unsure: the title/abstract does not allow a confident decision (needs manual review).
+  _values: [include, exclude, unsure]
 score:
   _type: number
   _description: "Probability (0.0-1.0) that the study should be included. ~0.9+ for Include, ~0.1 or lower for Exclude."

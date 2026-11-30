@@ -14,10 +14,17 @@ test_that("example_project builds a clean, complete project", {
   # refinement: Gencheva's subgroups are linked; the main analysis still uses its total
   g <- read_study(p, "gencheva2022")$metadata$groups
   expect_equal(vapply(g, function(x) x$parent_group_id %||% NA_character_, "")[4:5], c("pe", "pe"))
-  ma <- run_meta_analysis(p, "IL-6 in preeclampsia vs normotensive pregnancy")
-  sel <- ma$selection[ma$selection$study_id == "gencheva2022", ]
-  expect_equal(sel$how, c("reported", "reported"))
-  expect_equal(sel$n, c(37, 50))
+  if (rlang::is_installed("metafor")) {
+    ma <- run_meta_analysis(p, "IL-6 in preeclampsia vs normotensive pregnancy")
+    sel <- ma$selection[ma$selection$study_id == "gencheva2022", ]
+    expect_equal(sel$how, c("reported", "reported"))
+    expect_equal(sel$n, c(37, 50))
+  } else {
+    ad <- analysis_data(p, "IL-6 in preeclampsia vs normotensive pregnancy")
+    sel <- ad$selection[ad$selection$study_id == "gencheva2022", ]
+    expect_equal(sel$how, c("reported", "reported"))
+    expect_equal(sel$n, c(37, 50))
+  }
   expect_equal(get_schema(p)$`_form`$version, "1.1.0")
 })
 

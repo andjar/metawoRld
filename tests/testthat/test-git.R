@@ -59,4 +59,10 @@ test_that("sync explains when there is no repository or remote", {
   res <- sync_project(q)
   expect_true(res$committed); expect_false(res$pushed)
   expect_match(res$message, "No shared repository")
+
+  # commit_project() does not stage unrelated untracked files by default
+  writeLines("private draft", file.path(q, "draft.docx"))
+  expect_false(commit_project(q, "Should not commit stray file"))
+  tracked <- git(q, "ls-files")
+  expect_false("draft.docx" %in% tracked)
 })

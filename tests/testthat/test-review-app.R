@@ -61,6 +61,27 @@ test_that("review app verifies, corrects, rejects and maps variables", {
   })
 })
 
+test_that("review app dynamically exposes custom data_points fields from the form", {
+  p <- local_project()
+  f <- file.path(p, "forms", "extraction.yml")
+  txt <- readLines(f)
+  txt <- c(txt, "    fasting_state:", "      _type: enum", "      _values: [fasting, non_fasting]",
+           "      _description: \"Fasting status.\"", "      _required: false")
+  writeLines(txt, f)
+  d <- example_data(); d$fasting_state <- c("fasting", NA, NA)
+  add_study_data(p, "cust2020", example_metadata(), d)
+  expect_true("fasting_state" %in% metawoRld:::.review_editable_fields(get_schema(p)))
+
+  shiny::testServer(metawoRld:::.review_server, args = list(proj_path = p), {
+    session$setInputs(reviewer = "AHJ", status_filter = c("unverified", "changed"),
+                      flagged_only = FALSE, study_filter = "")
+    set_form(session, cur()$row, f_fasting_state = "non_fasting")
+    expect_equal(changed_fields(), "fasting_state")
+    session$setInputs(verify = 1)
+    expect_equal(read_study(p, "cust2020")$data$fasting_state[1], "non_fasting")
+  })
+})
+
 test_that("statistics are described in plain language", {
   r <- list(statistic_type = "median_iqr", value1 = 4.2, value2 = 3.1, value3 = NA)
   expect_equal(metawoRld:::.describe_statistic(r, "pg/mL"),

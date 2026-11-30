@@ -42,7 +42,8 @@ generate_dashboard <- function(path = ".", max_variables = 40) {
   writeLines(enc2utf8(lines), analyses_file, useBytes = TRUE)
 
   # ---- results.qmd
-  vars <- .variables_by_studies(world, read_rules(proj_path))
+  rules <- read_rules(proj_path)
+  vars <- .variables_by_studies(world, rules)
   vars <- utils::head(vars, max_variables)
   lines <- c("---", "title: Results by variable", "format:", "  dashboard:", "    scrolling: true", "    css: styles.css", "---", "")
   if (!length(vars)) {
@@ -51,7 +52,7 @@ generate_dashboard <- function(path = ".", max_variables = 40) {
     lines <- c(lines, "## Row {.tabset}", "")
     for (j in seq_along(vars)) {
       v <- vars[j]
-      d <- .variable_rows(world, names(v), read_rules(proj_path))
+      d <- .variable_rows(world, names(v), rules)
       f <- fs::path(fig_dir, paste0("variable_", j, ".png"))
       .png(f, width = 11, height = 1.9 + 0.22 * max(1, nrow(d)), {
         plot_variable(proj_path, names(v), world)
@@ -103,7 +104,8 @@ generate_dashboard <- function(path = ".", max_variables = 40) {
     if (length(a$subgroups) && nrow(r$subgroups)) c("", "**Subgroups:**", "",
       paste0("- ", .md_escape(r$subgroups$subgroup), ": ", .md_escape(r$subgroups$estimate), " (", r$subgroups$studies, " stud",
              ifelse(r$subgroups$studies == 1, "y", "ies"), ifelse(is.na(r$subgroups$I2), "", paste0(", I^2^ ", r$subgroups$I2)), ")"),
-      if (!is.na(r$subgroup_test)) c("", .md_escape(r$subgroup_test))),
+      if (!is.na(r$subgroup_test)) c("", .md_escape(r$subgroup_test)),
+      "", "_Note: shared reference groups have their sample size split across subgroups; subgroup rows are pooled under an independent-rows approximation._"),
     if (nrow(r$excluded)) c("", "**Not included:**", "", paste0("- ", .md_escape(r$excluded$study_id), ": ", .md_escape(r$excluded$reason)))
   )
   contrib <- .contribution_table(r)

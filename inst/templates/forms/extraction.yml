@@ -18,17 +18,23 @@
 #                 metawoRld validates the link and load_metawoRld() joins the
 #                 referenced fields onto the data.
 #   _ref_allow    Extra values accepted for a _ref field (e.g. POP_CHAR).
+#   _hash         (data_points fields) Defaults to true. Set to false for
+#                 non-value provenance/note fields whose edits keep verification.
+#   _fact         (metadata.groups fields) Set to true for inheritable group facts.
 #
 # Avoid the field names y, n, yes, no, on, off, true and false: YAML reads
 # them as TRUE/FALSE.
 #
-# The schema is deliberately generic. Adapt descriptions, add fields or
-# tighten enums for your review; keep the `_ref` links consistent.
+# Profiles declared under `_form.profiles` (bibliographic, groups, quantitative)
+# enable built-in group logic, value checks and meta-analyses. You may add custom
+# fields, tighten enums or edit descriptions freely while keeping profile fields
+# intact.
 
 _form:
   name: extraction
   kind: extraction
   version: 1.0.0
+  profiles: [bibliographic, groups, quantitative]
   entry:
     rows: variable_name
     columns: group_id
@@ -117,6 +123,7 @@ metadata:
         _type: string
         _description: "One of the group categories listed in the instructions, if one applies to this group; otherwise empty. Subgroups inherit the category of their parent group."
         _required: false
+        _fact: true
       parent_group_id:
         _type: string
         _description: "If this group is part of a larger group that is also reported (e.g. early-onset preeclampsia within all preeclampsia, or a subset of the whole cohort), the group_id of that larger group; otherwise empty."
@@ -142,6 +149,7 @@ data_points:
     measurement_id:
       _type: string
       _description: "Unique sequential id, e.g. 'dp1'."
+      _hash: false
     method_id:
       _type: string
       _description: "A metadata.methods[].method_id, or 'POP_CHAR' for population characteristics such as age or BMI."
@@ -192,15 +200,19 @@ data_points:
     source:
       _type: string
       _description: "Where in the paper the value is reported, e.g. 'Table 2', 'Figure 3 legend', 'Results'."
+      _hash: false
     source_page:
       _type: integer
       _description: "Page number of the PDF where the value appears (1 = first page of the file)."
       _required: false
+      _hash: false
     source_quote:
       _type: string
       _description: "The shortest verbatim snippet that shows the value, e.g. the table row label and numbers ('IL-6, pg/mL  5.1 (1.2)'). Max ~15 words."
       _required: false
+      _hash: false
     notes:
       _type: string
       _description: "Adjustments, subgroups or other caveats."
       _required: false
+      _hash: false

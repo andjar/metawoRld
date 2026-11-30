@@ -4,7 +4,7 @@
 \alias{list_submissions}
 \title{List submissions}
 \usage{
-list_submissions(path = ".", study_id = NULL, status = NULL)
+list_submissions(path = ".", study_id = NULL, status = NULL, viewer = NULL)
 }
 \arguments{
 \item{path}{Project root.}
@@ -13,6 +13,10 @@ list_submissions(path = ".", study_id = NULL, status = NULL)
 
 \item{status}{Only these statuses (\code{pending}, \code{accepted}, \code{rejected},
 \code{superseded}). Defaults to all.}
+
+\item{viewer}{Optional person id viewing the list. When set, pending
+submissions marked \code{blind: true} from other people are hidden unless
+\code{viewer} has the \code{arbiter} or \code{admin} role in \code{people.yml}.}
 }
 \value{
 A tibble with one row per submission.

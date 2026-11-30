@@ -15,5 +15,5 @@ exclusion reason.
 }
 \description{
 Computed only from \code{records.csv}, \code{screening.csv} and the accepted
-studies.
+studies (whose \code{study.yml} status is \code{"included"}).
 }

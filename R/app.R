@@ -36,9 +36,8 @@ launch <- function(path = NULL, person = getOption("metawoRld.person"), launch.b
 #' @export
 launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   rlang::check_installed(c("shiny", "bslib", "DT"), reason = "to use the metawoRld app.")
-  if (!is.null(path)) .app_state$path <- as.character(.check_project(path))
-  if (!is.null(person)) .app_state$person <- person
-  shiny::shinyApp(.app_ui(), .app_server)
+  init_path <- if (!is.null(path)) as.character(.check_project(path)) else NULL
+  shiny::shinyApp(.app_ui(), .make_app_server(init_path, person))
 }
 
 # ---- UI ----------------------------------------------------------------------
@@ -186,11 +185,13 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
 
 # ---- server -------------------------------------------------------------------
 
-.app_server <- function(input, output, session) {
-  proj <- shiny::reactiveVal(.app_state$path)
+.make_app_server <- function(init_path = NULL, init_person = NULL) {
+  function(input, output, session) {
+  proj <- shiny::reactiveVal(init_path)
   tick <- shiny::reactiveVal(0)
   bump <- function() tick(tick() + 1)
-  person <- shiny::reactiveVal(.app_state$person %||% getOption("metawoRld.person"))
+  person <- shiny::reactiveVal(init_person %||% getOption("metawoRld.person"))
+  auto_commit_r <- shiny::reactiveVal(TRUE)
   notify <- function(msg, type = "message") shiny::showNotification(msg, type = type, duration = if (type == "error") NULL else 6)
   try_do <- function(expr, success = NULL) {
     out <- tryCatch(expr, error = function(e) e)
@@ -203,13 +204,18 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     if (!is.null(success)) notify(success)
     invisible(out)
   }
-  auto_commit <- function(msg) if (isTRUE(.app_state$auto_commit %||% TRUE)) try(commit_project(proj(), msg), silent = TRUE)
-  open_project <- function(p) {
+  auto_commit <- function(msg) if (isTRUE(shiny::isolate(auto_commit_r()))) try(commit_project(proj(), msg, person = shiny::isolate(person())), silent = TRUE)
+  check_res <- shiny::reactiveVal(NULL)
+  publish_msg <- shiny::reactiveVal(NULL)
+  open_project <- function(p, initial_person = NULL) {
     p <- try_do(as.character(.check_project(p)))
     if (is.null(p)) return()
-    .app_state$path <- p
     .remember_recent(p)
-    session$reload()
+    if (!is.null(initial_person)) person(initial_person)
+    check_res(NULL)
+    publish_msg(NULL)
+    proj(p)
+    bump()
   }
 
   # tabs visible only with a project
@@ -230,11 +236,12 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     pp <- read_people(p)
     if (!nrow(pp)) return(shiny::span(class = "navbar-text me-3 small text-warning", "Add yourself in Setup > People"))
     choices <- stats::setNames(pp$id, paste0(pp$name, " (", pp$id, ")"))
-    shiny::div(class = "me-2", style = "width: 210px", shiny::selectInput("person", NULL, choices, selected = person() %||% pp$id[1], width = "100%"))
+    cur_p <- shiny::isolate(person())
+    sel <- if (!is.null(cur_p) && cur_p %in% pp$id) cur_p else pp$id[1]
+    shiny::div(class = "me-2", style = "width: 210px", shiny::selectInput("person", NULL, choices, selected = sel, width = "100%"))
   })
   shiny::observeEvent(input$person, {
-    person(input$person); .app_state$person <- input$person
-    options(metawoRld.person = input$person)
+    person(input$person)
   })
 
   # ---- Start
@@ -252,8 +259,7 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   shiny::observeEvent(input$example_go, {
     p <- fs::path(tempdir(), paste0("il6-example-", format(Sys.time(), "%H%M%S")))
     shiny::withProgress(message = "Building the example...", try_do(example_project(p)))
-    .app_state$person <- "arb"
-    open_project(p)
+    open_project(p, initial_person = "arb")
   })
   shiny::observeEvent(input$new_create, {
     lines <- function(x) trimws(strsplit(x %||% "", "\n")[[1]])
@@ -263,21 +269,24 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
       variable = input$new_variable, unit = if (nzchar(input$new_unit %||% "")) input$new_unit,
       inclusion_criteria = lines(input$new_incl), exclusion_criteria = lines(input$new_excl),
       person_id = tolower(trimws(input$new_pid)), person_name = input$new_pname, git = isTRUE(input$new_git)))
-    if (!is.null(p)) { .app_state$person <- tolower(trimws(input$new_pid)); open_project(p) }
+    if (!is.null(p)) open_project(p, initial_person = tolower(trimws(input$new_pid)))
   })
 
-  # ---- Overview
+  # ---- Overview (lightweight: avoids full hash check & git subprocesses on every click)
   status <- shiny::reactive({
     p <- proj(); tick()
     if (is.null(p)) return(NULL)
-    subs <- list_submissions(p)
+    subs <- list_submissions(p, viewer = person())
     vs <- tryCatch(verification_status(p), error = function(e) NULL)
-    chk <- suppressMessages(tryCatch(check_project(p), error = function(e) NULL))
+    cr <- check_res()
+    chk <- if (!is.null(cr)) cr$project else NULL
     list(studies = length(list_studies(p)), pending = sum(subs$status == "pending"),
          values = if (is.null(vs)) 0 else nrow(vs), verified = if (is.null(vs)) 0 else sum(vs$status == "verified"),
-         errors = sum(chk$level == "error"), warnings = sum(chk$level == "warning"),
+         checked = !is.null(chk),
+         errors = if (is.null(chk)) 0L else sum(chk$level == "error"),
+         warnings = if (is.null(chk)) 0L else sum(chk$level == "warning"),
          people = nrow(read_people(p)), analyses = length(tryCatch(read_analyses(p), error = function(e) list())),
-         site = fs::file_exists(fs::path(p, "_site", "index.html")), sync = sync_status(p))
+         site = fs::file_exists(fs::path(p, "_site", "index.html")))
   })
   output$overview <- shiny::renderUI({
     s <- status(); if (is.null(s)) return(NULL)
@@ -288,18 +297,19 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     if (!s$people) step("Register the people who work on the review.", "setup")
     if (s$pending) step(paste0(s$pending, " submission", if (s$pending > 1) "s are" else " is", " waiting for a decision."), "inbox")
     if (s$values - s$verified > 0) step(paste0(s$values - s$verified, " value", if (s$values - s$verified > 1) "s are" else " is", " not yet verified against the papers."), "review")
-    if (s$errors) step(paste0("The project check found ", s$errors, " problem", if (s$errors > 1) "s", "."), "check")
+    if (s$checked && s$errors) step(paste0("The project check found ", s$errors, " problem", if (s$errors > 1) "s", "."), "check")
     if (!s$analyses) step("Plan a meta-analysis.", "setup")
     if (s$studies && !s$site) step("Build the website to see the living meta-analysis.", "publish")
-    if (isTRUE(s$sync$repo) && isTRUE(s$sync$changes > 0)) step("You have changes not yet shared with the team (Sync).", "sync")
     if (!s$studies && !s$pending) steps <- c(steps, list(shiny::tags$li("Add the first study: in R with ", shiny::code("submit_study()"),
       ", from a CSV file with ", shiny::code("submission_template()"), ", or with DataFindR.")))
+    check_val <- if (!s$checked) "Not run" else if (s$errors) paste(s$errors, "errors") else "OK"
+    check_theme <- if (!s$checked) "light" else if (s$errors) "danger" else "success"
     shiny::tagList(
       bslib::layout_columns(col_widths = c(3, 3, 3, 3), fill = FALSE,
         vb("Studies accepted", s$studies, "book", "primary"),
         vb("Waiting in the inbox", s$pending, "inbox", if (s$pending) "warning" else "secondary"),
         vb("Values verified", pct, "check-double", "success"),
-        vb("Check", if (s$errors) paste(s$errors, "errors") else "OK", "shield-halved", if (s$errors) "danger" else "light")),
+        vb("Check", check_val, "shield-halved", check_theme)),
       bslib::card(bslib::card_header("Next steps"),
                   if (length(steps)) shiny::tags$ol(steps) else shiny::p("Everything is up to date."))
     )
@@ -307,10 +317,10 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   for (tab in c("setup", "inbox", "review", "check", "publish")) local({
     t <- tab; shiny::observeEvent(input[[paste0("go_", t)]], bslib::nav_select("nav", t))
   })
-  shiny::observeEvent(input$go_sync, .sync_modal(proj()))
+  shiny::observeEvent(input$go_sync, .sync_modal(proj(), auto_commit = shiny::isolate(auto_commit_r())))
 
   # ---- Inbox
-  pending <- shiny::reactive({ p <- proj(); tick(); if (is.null(p)) NULL else list_submissions(p, status = "pending") })
+  pending <- shiny::reactive({ p <- proj(); tick(); if (is.null(p)) NULL else list_submissions(p, status = "pending", viewer = person()) })
   output$inbox_table <- DT::renderDT({
     s <- pending(); shiny::req(s)
     show <- data.frame(Study = s$study_id, From = s$person, Channel = s$channel, `Data points` = s$n_data_points,
@@ -366,9 +376,9 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   })
   shiny::observeEvent(input$inbox_reject, {
     s <- sel_sub(); shiny::req(s)
-    try_do(reject_submission(proj(), s$study_id, s$extraction_id, reason = input$inbox_reason, person = person()),
-           paste0("Rejected ", s$extraction_id, "."))
-    auto_commit(paste0("Reject ", s$study_id, " (", s$extraction_id, ")")); bump()
+    r <- try_do(reject_submission(proj(), s$study_id, s$extraction_id, reason = input$inbox_reason, person = person()),
+                paste0("Rejected ", s$extraction_id, "."))
+    if (!is.null(r)) { auto_commit(paste0("Reject ", s$study_id, " (", s$extraction_id, ")")); bump() }
   })
   cmp_state <- shiny::reactiveVal(NULL)
   shiny::observeEvent(input$inbox_compare, {
@@ -376,7 +386,7 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     ids <- pending()$extraction_id[pending()$study_id == s$study_id]
     cmp <- try_do(compare_extractions(proj(), s$study_id, ids))
     if (is.null(cmp)) return()
-    dis <- cmp[!cmp$agree, , drop = FALSE]
+    dis <- .collapse_meta_disagreements(cmp[!cmp$agree, , drop = FALSE], ids)
     cmp_state(list(study_id = s$study_id, ids = ids, dis = dis))
     who <- vapply(ids, function(x) pending()$person[pending()$extraction_id == x], character(1))
     rows <- lapply(seq_len(nrow(dis)), function(i) {
@@ -384,12 +394,13 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
       shiny::tags$tr(shiny::tags$td(shiny::span(class = "small", dis$part[i]), shiny::br(), shiny::code(class = "small", dis$key[i])),
                      shiny::tags$td(dis$field[i]),
                      shiny::tags$td(shiny::radioButtons(paste0("pick_", i), NULL, inline = FALSE,
-                                                        choiceNames = paste0(who, ": ", substr(vals, 1, 60)), choiceValues = ids)))
+                                                        choiceNames = paste0(who, ": ", substr(vals, 1, 120)), choiceValues = ids)))
     })
     shiny::showModal(shiny::modalDialog(
       title = paste0("Reconcile ", s$study_id, ": ", nrow(dis), " disagreement", if (nrow(dis) != 1) "s"), size = "xl", easyClose = TRUE,
       if (!nrow(dis)) shiny::p("The extractions agree on everything.") else shiny::tagList(
         shiny::p(class = "small text-muted", "For each disagreement, pick the extraction that is right (check the paper). ",
+                 "Compound metadata sections (such as groups or methods) are chosen as a whole. ",
                  "Values all extractions agree on are accepted as they are; provenance records who agreed."),
         shiny::tags$table(class = "table table-sm", shiny::tags$thead(shiny::tags$tr(shiny::tags$th("Where"), shiny::tags$th("Field"), shiny::tags$th("Keep"))),
                           shiny::tags$tbody(rows))),
@@ -409,11 +420,11 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   review_started <- FALSE
   output$review_panel <- shiny::renderUI({
     p <- proj(); if (is.null(p)) return(NULL)
-    .review_ui("review", p, reviewer = person(), standalone = FALSE)
+    .review_ui("review", p, reviewer = shiny::isolate(person()), standalone = FALSE)
   })
   shiny::observe({
     p <- proj()
-    if (!is.null(p) && !review_started) { review_started <<- TRUE; .review_server("review", p, refresh = tick) }
+    if (!is.null(p) && !review_started) { review_started <<- TRUE; .review_server("review", proj, refresh = tick) }
   })
 
   # ---- Setup
@@ -437,10 +448,14 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     r <- rules_r(); v <- r$variables[[nm]] %||% list()
     if (nzchar(input$var_unit)) v$unit <- trimws(input$var_unit)
     syn <- trimws(strsplit(input$var_syn, ",")[[1]]); syn <- syn[nzchar(syn)]
-    if (length(syn)) v$synonyms <- as.list(unique(c(unlist(v$synonyms), syn)))
-    r$variables[[nm]] <- if (length(v)) v else list(unit = NULL)
-    try_do(.write_rules(fs::path(proj(), "_rules.yml"), r), paste0("Saved variable ", nm, "."))
-    auto_commit(paste0("Variable ", nm)); bump()
+    if (length(syn)) {
+      bad <- syn[vapply(syn, function(s) { ex <- canonical_variable(s, r); !is.na(ex) && !identical(ex, nm) }, logical(1))]
+      if (length(bad)) { notify(paste0("Synonym(s) already mapped to another variable: ", paste(bad, collapse = ", ")), "error"); return() }
+      v$synonyms <- as.list(unique(c(unlist(v$synonyms), syn)))
+    }
+    r$variables[[nm]] <- if (length(v)) v else list(synonyms = list())
+    res <- try_do(.write_rules(fs::path(proj(), "_rules.yml"), r), paste0("Saved variable ", nm, "."))
+    if (!is.null(res)) { auto_commit(paste0("Variable ", nm)); bump() }
   })
   output$cat_table <- DT::renderDT({
     cc <- rules_r()$group_categories
@@ -457,8 +472,8 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     w <- .parse_where(input$cat_where)
     if (length(w)) cc$where <- w
     r$group_categories[[nm]] <- if (length(cc)) cc else list(synonyms = list())
-    try_do(.write_rules(fs::path(proj(), "_rules.yml"), r), paste0("Saved category ", nm, "."))
-    auto_commit(paste0("Group category ", nm)); bump()
+    res <- try_do(.write_rules(fs::path(proj(), "_rules.yml"), r), paste0("Saved category ", nm, "."))
+    if (!is.null(res)) { auto_commit(paste0("Group category ", nm)); bump() }
   })
   analyses_r <- shiny::reactive({ tick(); shiny::req(proj()); tryCatch(read_analyses(proj()), error = function(e) list()) })
   output$an_table <- DT::renderDT({
@@ -502,8 +517,8 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
     f <- fs::path(proj(), "_metawoRld.yml"); cfg <- yaml::read_yaml(f)
     lines <- function(x) { x <- trimws(strsplit(x, "\n")[[1]]); as.list(x[nzchar(x)]) }
     cfg$inclusion_criteria <- lines(input$crit_incl); cfg$exclusion_criteria <- lines(input$crit_excl)
-    try_do(yaml::write_yaml(cfg, f), "Criteria saved.")
-    auto_commit("Update criteria"); bump()
+    res <- try_do({ yaml::write_yaml(cfg, f); TRUE }, "Criteria saved.")
+    if (!is.null(res)) { auto_commit("Update criteria"); bump() }
   })
   output$form_view <- shiny::renderUI({
     tick(); shiny::req(proj())
@@ -519,7 +534,8 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
                        if (identical(type, "array") && !is.null(n$`_items`)) describe(n$`_items`))
       }))
     }
-    shiny::tagList(shiny::p(class = "small", "Form version ", shiny::code(s$`_form`$version)),
+    shiny::tagList(shiny::p(class = "small", "Form version ", shiny::code(s$`_form`$version),
+                            if (length(.form_profiles(s))) shiny::tagList(shiny::HTML(" &middot; Profiles: "), shiny::code(paste(.form_profiles(s), collapse = ", ")))),
                    bslib::layout_columns(col_widths = c(6, 6),
                      shiny::div(shiny::h6("About each study"), describe(s$metadata)),
                      shiny::div(shiny::h6("Each reported value"), describe(s$data_points$`_items`))))
@@ -531,7 +547,6 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   })
 
   # ---- Check
-  check_res <- shiny::reactiveVal(NULL)
   shiny::observeEvent(input$check_run, {
     check_res(list(project = suppressMessages(check_project(proj())), values = check_values(proj())))
   })
@@ -557,7 +572,6 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   shiny::observeEvent(input$go_review2, bslib::nav_select("nav", "review"))
 
   # ---- Publish
-  publish_msg <- shiny::reactiveVal(NULL)
   shiny::observeEvent(input$publish_go, {
     has_quarto <- requireNamespace("quarto", quietly = TRUE) || nzchar(Sys.getenv("QUARTO_PATH", Sys.which("quarto")))
     if (!has_quarto) { publish_msg(shiny::div(class = "alert alert-warning mt-3", "Quarto is needed to build the website: ", shiny::a(href = "https://quarto.org/docs/get-started/", target = "_blank", "install Quarto"), ".")); return() }
@@ -574,24 +588,25 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
   output$publish_result <- shiny::renderUI(publish_msg())
 
   # ---- Sync
-  shiny::observeEvent(input$sync_open, { shiny::req(proj()); .sync_modal(proj()) })
+  shiny::observeEvent(input$sync_open, { shiny::req(proj()); .sync_modal(proj(), auto_commit = shiny::isolate(auto_commit_r())) })
   shiny::observeEvent(input$sync_go, {
-    r <- try_do(sync_project(proj(), message = paste("Work by", person() %||% "?")))
+    r <- try_do(sync_project(proj(), message = paste("Work by", person() %||% "?"), person = person()))
     if (!is.null(r)) { shiny::removeModal(); notify(r$message); bump() }
   })
   shiny::observeEvent(input$sync_init, {
-    try_do({ .git(proj(), c("init", "-q")); .ensure_gitattributes(proj()); commit_project(proj(), "Start keeping history") }, "Git history started.")
-    shiny::removeModal(); .sync_modal(proj())
+    res <- try_do({ .git(proj(), c("init", "-q")); .ensure_gitattributes(proj()); commit_project(proj(), "Start keeping history", person = person()) }, "Git history started.")
+    if (!is.null(res)) { shiny::removeModal(); .sync_modal(proj(), auto_commit = shiny::isolate(auto_commit_r())) }
   })
   shiny::observeEvent(input$sync_remote_go, {
     url <- trimws(input$sync_remote); shiny::req(nzchar(url))
-    try_do(.git(proj(), c("remote", "add", "origin", shQuote(url))), "Shared repository connected.")
-    shiny::removeModal(); .sync_modal(proj())
+    res <- try_do(.git(proj(), c("remote", "add", "origin", shQuote(url))), "Shared repository connected.")
+    if (!is.null(res)) { shiny::removeModal(); .sync_modal(proj(), auto_commit = shiny::isolate(auto_commit_r())) }
   })
-  shiny::observeEvent(input$sync_auto, .app_state$auto_commit <- isTRUE(input$sync_auto))
+  shiny::observeEvent(input$sync_auto, auto_commit_r(isTRUE(input$sync_auto)))
+  }
 }
 
-.sync_modal <- function(proj_path) {
+.sync_modal <- function(proj_path, auto_commit = TRUE) {
   st <- sync_status(proj_path)
   body <- if (!nzchar(.git_bin())) {
     shiny::p("Git is not installed, so the project cannot be shared from here. Install it from ",
@@ -610,7 +625,7 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
         shiny::div(class = "d-flex gap-2", shiny::textInput("sync_remote", NULL, placeholder = "https://github.com/you/your-review.git", width = "380px"),
                    shiny::actionButton("sync_remote_go", "Connect", class = "btn-outline-primary"))),
       shiny::p(class = "small text-muted", "Sync saves your work, fetches the team's work (new submissions appear in the Inbox) and sends yours."),
-      shiny::checkboxInput("sync_auto", "Save automatically after each action in the app", value = isTRUE(.app_state$auto_commit %||% TRUE))
+      shiny::checkboxInput("sync_auto", "Save automatically after each action in the app", value = isTRUE(auto_commit))
     )
   }
   shiny::showModal(shiny::modalDialog(title = "Share with the team", body, easyClose = TRUE,
@@ -634,6 +649,35 @@ launch_app <- function(path = NULL, person = getOption("metawoRld.person")) {
 }
 
 # ---- helpers ---------------------------------------------------------------------
+
+# Collapse compound metadata disagreements (e.g. groups[g1].name, groups[g1].n)
+# into one row per top-level metadata key so the Reconcile modal never offers
+# separate radio buttons that silently overwrite each other.
+.collapse_meta_disagreements <- function(dis, ids) {
+  if (!nrow(dis)) return(dis)
+  is_meta <- dis$part == "metadata"
+  meta <- dis[is_meta, , drop = FALSE]
+  rest <- dis[!is_meta, , drop = FALSE]
+  if (!nrow(meta)) return(dis)
+  keys <- unique(meta$key)
+  grouped <- lapply(keys, function(k) {
+    sub <- meta[meta$key == k, , drop = FALSE]
+    if (nrow(sub) == 1L) return(sub)
+    row <- sub[1, , drop = FALSE]
+    row$field <- paste0(k, " (", nrow(sub), " differences)")
+    for (x in ids) {
+      vals <- vapply(seq_len(nrow(sub)), function(j) {
+        v <- sub[[x]][j]
+        lbl <- sub(paste0("^", .regex_escape(k)), "", sub$field[j])
+        lbl <- sub("^\\.", "", lbl)
+        paste0(if (nzchar(lbl)) paste0(lbl, "=") else "", if (is.na(v)) "(absent)" else v)
+      }, character(1))
+      row[[x]] <- paste(vals, collapse = "; ")
+    }
+    row
+  })
+  dplyr::bind_rows(dplyr::bind_rows(grouped), rest)
+}
 
 # reconcile() choices from one pick (extraction id) per disagreement row.
 .choices_from_picks <- function(dis, picks) {

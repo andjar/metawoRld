@@ -8,7 +8,8 @@ load_metawoRld(
   path = ".",
   verbose = TRUE,
   drop_rejected = TRUE,
-  verified_only = FALSE
+  verified_only = FALSE,
+  include_status = "included"
 )
 }
 \arguments{
@@ -21,6 +22,10 @@ to \code{TRUE}.}
 
 \item{verified_only}{Keep only data points whose current values were
 verified? Defaults to \code{FALSE}.}
+
+\item{include_status}{Study statuses from \code{study.yml} to include. Defaults to
+\code{"included"}, leaving out studies marked \code{"excluded_after_extraction"} or
+\code{"retracted"}. Pass \code{NULL} to load all studies regardless of status.}
 }
 \value{
 A list with
@@ -30,9 +35,9 @@ string-vector) metadata fields; vectors are collapsed with \code{"; "}.}
 \item{\code{studies_data}}{All data points with a \code{study_id} column. For each
 \verb{_ref} field in the schema the scalar fields of the referenced object
 are joined, prefixed with the field name without \verb{_id} (e.g.
-\code{method_unit}, \code{group_name}). \code{verification_status} (see
-\code{\link[=verification_status]{verification_status()}}) and, when \verb{_rules.yml} defines variables,
-\code{variable_canonical} are added.}
+\code{method_unit}, \code{group_name}). Subgroups carry inherited group facts.
+\code{verification_status} (see \code{\link[=verification_status]{verification_status()}}) and, when \verb{_rules.yml}
+defines variables, \code{variable_canonical} are added.}
 \item{\code{studies_metadata}}{Named list of each study's metadata.}
 }
 }

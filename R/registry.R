@@ -183,21 +183,26 @@ add_records <- function(path = ".", records, search = "manual") {
   r$doi <- ifelse(nzchar(r$doi), normalize_identifier(r$doi), "")
   r$pmid <- ifelse(nzchar(r$pmid), normalize_identifier(r$pmid), "")
   r$record_id <- ifelse(nzchar(r$record_id), r$record_id, record_id(r$doi, r$pmid, r$title, r$year))
-  new <- logical(nrow(r))
-  for (i in seq_len(nrow(r))) {
-    j <- match(r$record_id[i], reg$record_id)
-    if (is.na(j)) {
-      row <- r[i, ]
-      row$searches <- search
-      reg <- rbind(reg, row)
-      new[i] <- TRUE
-    } else {
-      s <- unique(c(strsplit(reg$searches[j], "; ", fixed = TRUE)[[1]], search))
-      reg$searches[j] <- paste(s[nzchar(s)], collapse = "; ")
-    }
+
+  # Vectorized deduplication against existing registry and within incoming batch.
+  first_in_batch <- !duplicated(r$record_id)
+  m <- match(r$record_id, reg$record_id)
+  is_new <- is.na(m) & first_in_batch
+
+  hit_idx <- unique(m[!is.na(m)])
+  if (length(hit_idx)) {
+    reg$searches[hit_idx] <- vapply(reg$searches[hit_idx], function(cur) {
+      s <- unique(c(strsplit(cur, "; ", fixed = TRUE)[[1]], search))
+      paste(s[nzchar(s)], collapse = "; ")
+    }, character(1))
+  }
+  if (any(is_new)) {
+    add_df <- r[is_new, , drop = FALSE]
+    add_df$searches <- search
+    reg <- rbind(as.data.frame(reg, stringsAsFactors = FALSE), add_df)
   }
   .write_char_csv(reg, fs::path(proj_path, "records.csv"))
-  invisible(dplyr::tibble(record_id = r$record_id, new = new))
+  invisible(dplyr::tibble(record_id = r$record_id, new = is_new))
 }
 
 #' @rdname read_records
@@ -264,8 +269,18 @@ add_screening <- function(path = ".", record_id, stage = c("title_abstract", "fu
                      person = person, kind = kind, timestamp = .now(), stringsAsFactors = FALSE)
   reason <- rows$reason; reason[is.na(reason)] <- ""; rows$reason <- reason
   f <- fs::path(proj_path, "screening.csv")
-  all <- rbind(.read_char_csv(f, .screening_cols), rows)
-  .write_char_csv(all, f)
+  rows[] <- lapply(rows, function(x) { x <- as.character(x); x[is.na(x)] <- ""; x })
+  can_append <- fs::file_exists(f) && identical(
+    tryCatch(names(readr::read_csv(f, n_max = 0, col_types = readr::cols(.default = "c"),
+                                   progress = FALSE, show_col_types = FALSE)), error = function(e) NULL),
+    .screening_cols
+  )
+  if (can_append) {
+    readr::write_csv(rows[, .screening_cols, drop = FALSE], f, na = "", append = TRUE, col_names = FALSE)
+  } else {
+    all <- rbind(as.data.frame(.read_char_csv(f, .screening_cols), stringsAsFactors = FALSE), rows)
+    .write_char_csv(all, f)
+  }
   invisible(rows)
 }
 
@@ -280,28 +295,74 @@ screening_status <- function(path = ".") {
   empty <- dplyr::tibble(record_id = character(0), stage = character(0), outcome = character(0),
                          reason = character(0), n_decisions = integer(0))
   if (!nrow(s)) return(empty)
-  s$ord <- seq_len(nrow(s))
-  out <- lapply(split(s, paste(s$record_id, s$stage, sep = "\r")), function(d) {
-    cons <- d[d$kind == "consensus", , drop = FALSE]
-    ind <- d[d$kind == "individual", , drop = FALSE]
-    ind <- ind[!duplicated(ind$person, fromLast = TRUE), , drop = FALSE]
-    if (nrow(cons)) {
-      last <- cons[nrow(cons), ]
-      outcome <- last$decision; reason <- last$reason
-    } else if (length(unique(ind$decision)) == 1) {
-      outcome <- ind$decision[1]; reason <- paste(unique(ind$reason[nzchar(ind$reason)]), collapse = "; ")
-    } else {
-      outcome <- "conflict"; reason <- ""
+
+  k <- paste(s$record_id, s$stage, sep = "\r")
+  uk <- sort(unique(k))
+  first <- match(uk, k)
+  rec_id <- s$record_id[first]
+  stg <- s$stage[first]
+
+  # Latest individual decision per (record_id, stage, person)
+  ind_idx <- which(s$kind == "individual")
+  n_dec <- integer(length(uk))
+  outcome <- rep("conflict", length(uk))
+  reason <- rep("", length(uk))
+  if (length(ind_idx)) {
+    ind <- s[ind_idx, , drop = FALSE]
+    ik <- k[ind_idx]
+    keep <- !duplicated(paste(ik, ind$person, sep = "\r"), fromLast = TRUE)
+    ind <- ind[keep, , drop = FALSE]
+    ik <- ik[keep]
+    grp <- match(ik, uk)
+    n_dec <- tabulate(grp, nbins = length(uk))
+    by_dec <- split(ind$decision, grp)
+    by_rsn <- split(ind$reason, grp)
+    g_ids <- as.integer(names(by_dec))
+    for (pos in seq_along(g_ids)) {
+      gi <- g_ids[pos]
+      ud <- unique(by_dec[[pos]])
+      if (length(ud) == 1L) {
+        outcome[gi] <- ud[1]
+        ur <- unique(by_rsn[[pos]][nzchar(by_rsn[[pos]])])
+        reason[gi] <- paste(ur, collapse = "; ")
+      }
     }
-    dplyr::tibble(record_id = d$record_id[1], stage = d$stage[1], outcome = outcome, reason = reason, n_decisions = nrow(ind))
-  })
-  dplyr::bind_rows(c(list(empty), unname(out)))
+  }
+
+  # Latest consensus decision per (record_id, stage) overrides individuals
+  cons_idx <- which(s$kind == "consensus")
+  if (length(cons_idx)) {
+    cons <- s[cons_idx, , drop = FALSE]
+    ck <- k[cons_idx]
+    keep <- !duplicated(ck, fromLast = TRUE)
+    cons <- cons[keep, , drop = FALSE]
+    cg <- match(ck[keep], uk)
+    outcome[cg] <- cons$decision
+    reason[cg] <- cons$reason
+  }
+
+  dplyr::tibble(record_id = rec_id, stage = stg, outcome = outcome, reason = reason, n_decisions = as.integer(n_dec))
+}
+
+.included_studies <- function(proj_path) {
+  ids <- list_studies(proj_path)
+  if (!length(ids)) return(character(0))
+  keep <- vapply(ids, function(id) {
+    sf <- fs::path(proj_path, "data", id, "study.yml")
+    st <- if (fs::file_exists(sf)) tryCatch(yaml::read_yaml(sf)$status, error = function(e) "included") else "included"
+    identical(as.character(st %||% "included"), "included")
+  }, logical(1))
+  ids[keep]
+}
+
+.excluded_studies <- function(proj_path) {
+  setdiff(list_studies(proj_path), .included_studies(proj_path))
 }
 
 #' Counts for a PRISMA 2020 flow diagram
 #'
 #' Computed only from `records.csv`, `screening.csv` and the accepted
-#' studies.
+#' studies (whose `study.yml` status is `"included"`).
 #'
 #' @param path Project root.
 #' @return A tibble with `stage` and `n`, including one row per full-text
@@ -312,11 +373,15 @@ prisma_counts <- function(path = ".") {
   rec <- read_records(proj_path)
   st <- screening_status(proj_path)
   dup <- sum(nzchar(rec$duplicate_of))
-  ta <- st[st$stage == "title_abstract", , drop = FALSE]
-  ft <- st[st$stage == "full_text", , drop = FALSE]
+  non_dup_ids <- rec$record_id[!nzchar(rec$duplicate_of)]
+  st_live <- st[st$record_id %in% non_dup_ids, , drop = FALSE]
+  ta <- st_live[st_live$stage == "title_abstract", , drop = FALSE]
+  ft <- st_live[st_live$stage == "full_text", , drop = FALSE]
   reasons <- ft$reason[ft$outcome == "exclude"]
   reasons[!nzchar(reasons)] <- "Not specified"
   rt <- if (length(reasons)) sort(table(reasons), decreasing = TRUE) else integer(0)
+  inc_studies <- .included_studies(proj_path)
+  exc_studies <- .excluded_studies(proj_path)
   dplyr::bind_rows(
     dplyr::tibble(
       stage = c("Records identified", "Duplicates removed", "Records screened (title/abstract)",
@@ -327,7 +392,7 @@ prisma_counts <- function(path = ".") {
     ),
     dplyr::tibble(stage = paste0("  Excluded: ", names(rt)), n = as.integer(rt)),
     dplyr::tibble(stage = c("Studies included", "Reports of included studies"),
-                  n = c(length(list_studies(proj_path)), sum(nzchar(rec$study_id))))
+                  n = c(length(inc_studies), sum(nzchar(rec$study_id) & !rec$study_id %in% exc_studies)))
   )
 }
 
@@ -347,7 +412,7 @@ prisma_counts <- function(path = ".") {
 .write_char_csv <- function(d, file) {
   d <- as.data.frame(d, stringsAsFactors = FALSE)
   d[] <- lapply(d, function(x) { x <- as.character(x); x[is.na(x)] <- ""; x })
-  data.table::fwrite(d, file, na = "")
+  readr::write_csv(d, file, na = "")
   invisible(file)
 }
 

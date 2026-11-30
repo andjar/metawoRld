@@ -18,7 +18,7 @@ URL: https://andjar.github.io/metawoRld/, https://github.com/andjar/metawoRld
 BugReports: https://github.com/andjar/metawoRld/issues
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
-RoxygenNote: 7.3.1
+RoxygenNote: 7.3.2
 Depends:
     R (>= 4.1.0)
 Imports:
@@ -26,7 +26,6 @@ Imports:
     digest,
     dplyr,
     fs,
-    git2r,
     glue,
     grDevices,
     graphics,

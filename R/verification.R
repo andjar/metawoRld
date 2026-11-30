@@ -79,7 +79,7 @@ set_verification <- function(path = ".", study_id, measurement_id,
     v <- rbind(v, new)
   }
   v <- v[order(match(v$measurement_id, data$measurement_id)), , drop = FALSE]
-  data.table::fwrite(v, fs::path(dir, "verification.csv"), na = "")
+  .write_char_csv(v, fs::path(dir, "verification.csv"))
   .write_datapackage(proj_path, study_id)
   invisible(v)
 }
@@ -161,15 +161,11 @@ update_data_point <- function(path = ".", study_id, measurement_id, ..., verify 
 
 .read_verification <- function(study_dir) {
   f <- fs::path(study_dir, "verification.csv")
-  empty <- as.data.frame(stats::setNames(rep(list(character(0)), length(.verif_cols)), .verif_cols), stringsAsFactors = FALSE)
-  if (!fs::file_exists(f)) return(empty)
-  v <- utils::read.csv(f, colClasses = "character", na.strings = character(0), check.names = FALSE)
-  for (c in setdiff(.verif_cols, names(v))) v[[c]] <- if (nrow(v)) "" else character(0)
-  v[, .verif_cols, drop = FALSE]
+  as.data.frame(.read_char_csv(f, .verif_cols), stringsAsFactors = FALSE)[, .verif_cols, drop = FALSE]
 }
 
 .row_hashes <- function(data, schema) {
-  fields <- setdiff(.schema_fields(schema$data_points$`_items`), .hash_exclude)
+  fields <- setdiff(.schema_fields(schema$data_points$`_items`), .hash_exclude_fields(schema))
   fields <- intersect(fields, names(data))
   h <- vapply(seq_len(nrow(data)), function(i) {
     vals <- vapply(fields, function(f) {

@@ -12,8 +12,7 @@ hash_file <- function(file) {
 }
 
 # Write data/<study_id>/datapackage.json (Frictionless Data Package).
-.write_datapackage <- function(proj_path, study_id) {
-  dir <- .study_dir(proj_path, study_id)
+.write_datapackage <- function(proj_path, study_id, dir = .study_dir(proj_path, study_id)) {
   schema <- get_schema(proj_path, "extraction")
   cfg <- read_config(proj_path)
   study <- yaml::read_yaml(fs::path(dir, "study.yml"))
@@ -78,26 +77,43 @@ check_project <- function(path = ".", ci = FALSE) {
   cfg <- tryCatch(read_config(proj_path), error = function(e) { add("error", "_metawoRld.yml", conditionMessage(e)); list() })
   if (!identical(as.integer(cfg$spec_version %||% NA), 1L)) add("error", "_metawoRld.yml", "`spec_version: 1` is missing.")
   schema <- tryCatch(get_schema(proj_path, "extraction"), error = function(e) { add("error", "forms/extraction.yml", conditionMessage(e)); NULL })
+  if (!is.null(schema)) add("error", "forms/extraction.yml", .check_form_profiles(schema))
   forms <- tryCatch(list_forms(proj_path), error = function(e) { add("error", "forms/", conditionMessage(e)); NULL })
   people <- tryCatch(read_people(proj_path), error = function(e) { add("error", "people.yml", conditionMessage(e)); NULL })
   actors <- people$id %||% character(0)
+  tool_ids <- if (!is.null(people)) people$id[people$type == "tool"] else character(0)
   if (!is.null(people) && !nrow(people)) add("warning", "people.yml", "No people registered; see add_person().")
   rules <- tryCatch(read_rules(proj_path), error = function(e) { add("error", "_rules.yml", conditionMessage(e)); NULL })
 
-  bad_dirs <- setdiff(fs::path_file(fs::dir_ls(fs::path(proj_path, "data"), type = "directory")), list_studies(proj_path))
+  data_dir <- fs::path(proj_path, "data")
+  study_ids <- list_studies(proj_path)
+  bad_dirs <- if (fs::dir_exists(data_dir)) setdiff(fs::path_file(fs::dir_ls(data_dir, type = "directory")), study_ids) else character(0)
+  bad_dirs <- bad_dirs[!startsWith(bad_dirs, ".")]
   if (length(bad_dirs)) add("error", paste0("data/", bad_dirs), "Folder name is not a valid study id.")
 
+  valid_study_status <- c("included", "excluded_after_extraction", "retracted")
   if (!is.null(schema)) {
     form_major <- .major(schema$`_form`$version)
-    for (id in list_studies(proj_path)) {
+    for (id in study_ids) {
       where <- paste0("data/", id)
       dir <- .study_dir(proj_path, id)
-      add("error", where, .study_errors(proj_path, id, check_links = TRUE))
       add("error", where, .hash_problems(dir))
-      s <- tryCatch(.read_study_dir(dir, schema), error = function(e) NULL)
-      if (is.null(s)) next
+      if (!fs::file_exists(fs::path(dir, "data.csv"))) {
+        add("error", where, "data.csv not found.")
+        next
+      }
+      s <- tryCatch(.read_study_dir(dir, schema), error = function(e) e)
+      if (inherits(s, "error")) {
+        add("error", where, conditionMessage(s))
+        next
+      }
+      add("error", where, .validate_parts(s$metadata, s$data, schema, check_links = TRUE))
       if (!fs::file_exists(fs::path(dir, "study.yml"))) add("error", where, "study.yml is missing.")
       if (!identical(s$study$study_id, id)) add("error", where, "study.yml: study_id does not match the folder name.")
+      st <- s$study$status %||% "included"
+      if (!is.character(st) || length(st) != 1 || !st %in% valid_study_status) {
+        add("error", where, paste0("study.yml: invalid status '", paste(st, collapse = ", "), "'."))
+      }
       fv <- s$study$form_version
       if (is.null(fv)) add("warning", where, "study.yml: form_version is missing.")
       else if (!identical(.major(fv), form_major)) {
@@ -115,6 +131,8 @@ check_project <- function(path = ".", ci = FALSE) {
         v <- .read_verification(dir)
         unknown <- setdiff(unique(v$reviewer[nzchar(v$reviewer)]), actors)
         add("warning", where, if (length(unknown)) paste0("verification.csv: unknown reviewer: ", paste(unknown, collapse = ", ")))
+        tool_ver <- intersect(unique(v$reviewer[nzchar(v$reviewer)]), tool_ids)
+        add("warning", where, if (length(tool_ver)) paste0("verification.csv: tool listed as human reviewer: ", paste(tool_ver, collapse = ", ")))
       }
     }
   }

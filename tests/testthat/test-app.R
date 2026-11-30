@@ -28,12 +28,15 @@ test_that("write_analyses validates and round-trips", {
   expect_error(write_analyses(p, list(list(name = "B", variable = "x", measure = "SMD", compare = "PE"))), "two group categories")
 })
 
-test_that("reconcile choices are built from one pick per disagreement", {
+test_that("reconcile choices collapse compound metadata disagreements cleanly", {
   dis <- data.frame(part = c("metadata", "metadata", "data", "data", "data"),
                     key = c("groups", "groups", "k1", "k2", "k2"), field = c("groups[g1].name", "groups[g1].n", "(row)", "(row)", "value1"),
                     e1 = c("A", "1", "present", NA, NA), e2 = c("B", "2", NA, "present", "5"), stringsAsFactors = FALSE)
-  ch <- metawoRld:::.choices_from_picks(dis, c("e2", "e2", "e2", "e2", "e2"))
-  expect_equal(nrow(ch), 4)                                       # metadata key once
+  collapsed <- metawoRld:::.collapse_meta_disagreements(dis, c("e1", "e2"))
+  expect_equal(nrow(collapsed), 4)                                # compound metadata key collapsed into one picker row
+  expect_match(collapsed$e1[1], "\\[g1\\]\\.name=A; \\[g1\\]\\.n=1")
+  ch <- metawoRld:::.choices_from_picks(collapsed, c("e2", "e2", "e2", "e2"))
+  expect_equal(nrow(ch), 4)
   expect_equal(ch$value[ch$key == "k1"], "drop")                   # picked e2, where the row is absent
   expect_equal(ch$from[ch$key == "k2" & ch$field == "(row)"], "e2")
   expect_equal(metawoRld:::.parse_where("category = PE; onset = early|late"), list(category = list("PE"), onset = list("early", "late")))
@@ -97,5 +100,20 @@ test_that("app server: overview, inbox accept/reconcile, setup", {
     expect_true("ex" %in% read_people(p)$id)
     session$setInputs(check_run = 1)
     expect_equal(sum(check_res()$project$level == "error"), 0)
+  })
+})
+
+test_that("launch_app isolates per-session project and person state", {
+  p1 <- team_project()
+  p2 <- team_project()
+  app1 <- launch_app(p1, person = "ahj")
+  app2 <- launch_app(p2, person = "kb")
+  shiny::testServer(app1, {
+    expect_equal(proj(), as.character(fs::path_norm(p1)))
+    expect_equal(person(), "ahj")
+  })
+  shiny::testServer(app2, {
+    expect_equal(proj(), as.character(fs::path_norm(p2)))
+    expect_equal(person(), "kb")
   })
 })

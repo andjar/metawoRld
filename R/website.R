@@ -126,7 +126,13 @@ use_github_action_quarto <- function(path = ".", overwrite = FALSE) {
   invisible(proj_path)
 }
 
-.md_escape <- function(x) gsub("\\|", "\\\\|", gsub("[\r\n]+", " ", x))
+.md_escape <- function(x) {
+  x <- gsub("[\r\n]+", " ", as.character(x))
+  x <- gsub("\\|", "\\\\|", x)
+  # Neutralize fenced code chunks and Quarto shortcodes in untrusted metadata.
+  x <- gsub("```+", "' ' '", x)
+  gsub("\\{\\{<", "\\\\{\\\\{<", x)
+}
 
 .is_obj_array <- function(v) is.list(v) && length(v) > 0 && is.null(names(v)) && all(vapply(v, is.list, logical(1)))
 

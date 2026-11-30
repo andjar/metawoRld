@@ -11,6 +11,11 @@ test_that("study pages are generated with relative data paths and stale pages re
   expect_equal(fm$title, 'Quote "this": yes')
   expect_true(any(grepl('"../data/abc2020/data.csv"', txt, fixed = TRUE)))
   expect_true(any(grepl("| group_id | name | sample_size |", txt, fixed = TRUE)))
+
+  # Untrusted metadata containing code fences or Quarto shortcodes is neutralized
+  esc <- metawoRld:::.md_escape("Text ```{r}\nsystem('bad')\n``` and {{< include x >}}")
+  expect_false(grepl("```", esc, fixed = TRUE))
+  expect_false(grepl("{{<", esc, fixed = TRUE))
 })
 
 test_that("GitHub workflow is written", {

@@ -57,7 +57,8 @@ add_study_data <- function(path = ".",
   study_dir <- .study_dir(proj_path, study_id)
   verification <- NULL
   old <- NULL
-  if (fs::dir_exists(study_dir)) {
+  exists <- fs::dir_exists(study_dir)
+  if (exists) {
     if (!overwrite) {
       rlang::abort(paste0("Study '", study_id, "' already exists. Use `overwrite = TRUE` to replace it."))
     }
@@ -65,10 +66,7 @@ add_study_data <- function(path = ".",
     # Keep reviewers' decisions; changed values show up as "changed".
     vf <- fs::path(study_dir, "verification.csv")
     if (fs::file_exists(vf)) verification <- readLines(vf, warn = FALSE)
-    fs::dir_delete(study_dir)
   }
-  fs::dir_create(study_dir)
-  if (!is.null(verification)) writeLines(verification, fs::path(study_dir, "verification.csv"))
 
   study <- list(
     study_id = study_id,
@@ -78,12 +76,34 @@ add_study_data <- function(path = ".",
     notes = old$study$notes %||% ""
   )
   study$reports <- .clean_reports(study$reports)
-  yaml::write_yaml(study, fs::path(study_dir, "study.yml"))
-  yaml::write_yaml(metadata, fs::path(study_dir, "metadata.yml"))
-  .write_data_csv(data, schema, fs::path(study_dir, "data.csv"))
   prov <- .build_provenance(data, metadata, provenance, old, schema)
-  .write_char_csv(prov, fs::path(study_dir, "provenance.csv"))
-  .write_datapackage(proj_path, study_id)
+
+  # Stage all files in a temporary sibling folder before replacing study_dir so
+  # a mid-write failure never leaves an accepted study corrupted or deleted.
+  tmp_dir <- fs::path(proj_path, "data", paste0(".tmp-", study_id, "-", Sys.getpid()))
+  if (fs::dir_exists(tmp_dir)) fs::dir_delete(tmp_dir)
+  fs::dir_create(tmp_dir)
+  on.exit(if (fs::dir_exists(tmp_dir)) try(fs::dir_delete(tmp_dir), silent = TRUE), add = TRUE)
+
+  if (!is.null(verification)) writeLines(verification, fs::path(tmp_dir, "verification.csv"))
+  yaml::write_yaml(study, fs::path(tmp_dir, "study.yml"))
+  yaml::write_yaml(metadata, fs::path(tmp_dir, "metadata.yml"))
+  .write_data_csv(data, schema, fs::path(tmp_dir, "data.csv"))
+  .write_char_csv(prov, fs::path(tmp_dir, "provenance.csv"))
+  .write_datapackage(proj_path, study_id, dir = tmp_dir)
+
+  if (exists) {
+    bak_dir <- fs::path(proj_path, "data", paste0(".bak-", study_id, "-", Sys.getpid()))
+    if (fs::dir_exists(bak_dir)) fs::dir_delete(bak_dir)
+    fs::file_move(study_dir, bak_dir)
+    ok <- tryCatch({ fs::file_move(tmp_dir, study_dir); TRUE }, error = function(e) {
+      if (fs::dir_exists(bak_dir) && !fs::dir_exists(study_dir)) try(fs::file_move(bak_dir, study_dir), silent = TRUE)
+      rlang::abort(paste0("Failed to replace study '", study_id, "': ", conditionMessage(e)))
+    })
+    if (isTRUE(ok) && fs::dir_exists(bak_dir)) fs::dir_delete(bak_dir)
+  } else {
+    fs::file_move(tmp_dir, study_dir)
+  }
 
   invisible(study_dir)
 }
@@ -124,6 +144,9 @@ list_studies <- function(path = ".") {
 #'   to `TRUE`.
 #' @param verified_only Keep only data points whose current values were
 #'   verified? Defaults to `FALSE`.
+#' @param include_status Study statuses from `study.yml` to include. Defaults to
+#'   `"included"`, leaving out studies marked `"excluded_after_extraction"` or
+#'   `"retracted"`. Pass `NULL` to load all studies regardless of status.
 #'
 #' @return A list with
 #' \describe{
@@ -132,13 +155,14 @@ list_studies <- function(path = ".") {
 #'   \item{`studies_data`}{All data points with a `study_id` column. For each
 #'     `_ref` field in the schema the scalar fields of the referenced object
 #'     are joined, prefixed with the field name without `_id` (e.g.
-#'     `method_unit`, `group_name`). `verification_status` (see
-#'     [verification_status()]) and, when `_rules.yml` defines variables,
-#'     `variable_canonical` are added.}
+#'     `method_unit`, `group_name`). Subgroups carry inherited group facts.
+#'     `verification_status` (see [verification_status()]) and, when `_rules.yml`
+#'     defines variables, `variable_canonical` are added.}
 #'   \item{`studies_metadata`}{Named list of each study's metadata.}
 #' }
 #' @export
-load_metawoRld <- function(path = ".", verbose = TRUE, drop_rejected = TRUE, verified_only = FALSE) {
+load_metawoRld <- function(path = ".", verbose = TRUE, drop_rejected = TRUE, verified_only = FALSE,
+                           include_status = "included") {
   proj_path <- .check_project(path)
   schema <- get_schema(proj_path, "extraction")
   rules <- read_rules(proj_path)
@@ -152,6 +176,8 @@ load_metawoRld <- function(path = ".", verbose = TRUE, drop_rejected = TRUE, ver
       if (verbose) rlang::warn(paste0("Skipping '", id, "': ", conditionMessage(res)))
       next
     }
+    st <- as.character(res$study$status %||% "included")
+    if (!is.null(include_status) && !st %in% include_status) next
     metas[[id]] <- res$metadata
     d <- res$data
     if (nrow(d) > 0) {
@@ -252,8 +278,7 @@ validate_world <- function(path = ".", check_links = TRUE) {
        provenance = .read_char_csv(fs::path(study_dir, "provenance.csv"), .prov_cols))
 }
 
-.study_errors <- function(proj_path, study_id, check_links) {
-  schema <- get_schema(proj_path, "extraction")
+.study_errors <- function(proj_path, study_id, check_links, schema = get_schema(proj_path, "extraction")) {
   study_dir <- .study_dir(proj_path, study_id)
   if (!fs::dir_exists(study_dir)) return(paste0("Study folder not found: ", study_dir))
   if (!fs::file_exists(fs::path(study_dir, "data.csv"))) return("data.csv not found.")
@@ -266,6 +291,7 @@ validate_world <- function(path = ".", check_links = TRUE) {
   c(
     validate_against_schema(metadata, schema$metadata, path = "metadata"),
     validate_against_schema(data, schema$data_points, path = "data_points"),
+    .validate_unique_ids(metadata, data, schema),
     if (check_links) validate_links(metadata, data, schema),
     if (check_links) .group_tree_errors(metadata$groups)
   )
@@ -322,11 +348,14 @@ validate_world <- function(path = ".", check_links = TRUE) {
   provenance <- utils::modifyList(defaults, as.list(provenance %||% list()))
   out <- data.frame(measurement_id = ids, stringsAsFactors = FALSE)
   for (c in setdiff(.prov_cols, "measurement_id")) out[[c]] <- as.character(provenance[[c]] %||% "")
-  # Keep the provenance of values that did not change.
-  if (!is.null(old) && nrow(old$provenance) && nrow(data) && nrow(old$data)) {
-    new_h <- .row_hashes(data, schema)
-    old_h <- .row_hashes(old$data, schema)
-    same <- names(new_h)[names(new_h) %in% names(old_h) & new_h == old_h[names(new_h)]]
+  # Keep the provenance of values (and metadata) that did not change.
+  if (!is.null(old) && nrow(old$provenance)) {
+    same <- character(0)
+    if (nrow(data) && nrow(old$data)) {
+      new_h <- .row_hashes(data, schema)
+      old_h <- .row_hashes(old$data, schema)
+      same <- names(new_h)[names(new_h) %in% names(old_h) & new_h == old_h[names(new_h)]]
+    }
     if (identical(.meta_signature(.clean_for_yaml(old$metadata)), .meta_signature(metadata))) same <- c("_metadata", same)
     for (id in same) {
       j <- match(id, old$provenance$measurement_id)
@@ -361,7 +390,7 @@ validate_world <- function(path = ".", check_links = TRUE) {
     }
   }
   data <- data[, c(intersect(cols, names(data)), setdiff(names(data), cols)), drop = FALSE]
-  data.table::fwrite(data, file, na = "")
+  readr::write_csv(data, file, na = "")
   invisible(file)
 }
 
@@ -374,6 +403,12 @@ validate_world <- function(path = ".", check_links = TRUE) {
     if (is.null(objs) || length(objs) == 0) next
     lookup <- .rows_to_df(if (is.data.frame(objs)) lapply(seq_len(nrow(objs)), function(k) .df_row(objs, k)) else objs)
     if (!r$id_field %in% names(lookup)) next
+    if (identical(r$array, "groups") && identical(r$id_field, "group_id")) {
+      gf <- .group_facts(objs, schema)
+      for (fc in setdiff(names(gf), c("group_id", "name", "parent_group_id"))) {
+        lookup[[fc]] <- gf[[fc]][match(as.character(lookup$group_id), gf$group_id)]
+      }
+    }
     keep <- vapply(lookup, function(col) !is.list(col), logical(1))
     lookup <- lookup[, keep, drop = FALSE]
     prefix <- paste0(sub("_id$", "", r$field), "_")
