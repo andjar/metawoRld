@@ -43,7 +43,7 @@ create_metawoRld(
                          "Group sizes or IL-6 values not reported"),
   git_init = FALSE
 )
-#> Created metawoRld project at /tmp/RtmpPwPINK/il6-preeclampsia
+#> Created metawoRld project at /tmp/RtmpHSYaZn/il6-preeclampsia
 ```
 
 Everyone who screens, extracts or verifies is registered once. Every
@@ -170,7 +170,7 @@ e$data_points[[1]][c("variable_name", "group_id", "statistic_type", "value1", "v
 #> [1] "Abstract (p. 1); Results (p. 2-3)"
 id <- submit_study(path, "afshari2005", e$metadata, e$data_points, person = "ext1",
                    channel = "entry_form")
-#> Submitted afshari2005 (20261113T095419-ext1-extraction): 6 data point(s).
+#> Submitted afshari2005 (20261130T230100-ext1-extraction): 6 data point(s).
 ```
 
 Invalid data are refused with every problem listed, and nothing is
@@ -194,28 +194,28 @@ with a record of where each one came from:
 ``` r
 
 accept_submission(path, "afshari2005", id, person = "arb")
-#> Accepted 20261113T095419-ext1-extraction into data/afshari2005.
+#> Accepted 20261130T230100-ext1-extraction into data/afshari2005.
 read_study(path, "afshari2005")$provenance[, c("measurement_id", "person", "channel", "timestamp")]
 #> # A tibble: 7 × 4
 #>   measurement_id person channel    timestamp           
 #>   <chr>          <chr>  <chr>      <chr>               
-#> 1 _metadata      ext1   entry_form 2026-11-13T09:54:19Z
-#> 2 dp1            ext1   entry_form 2026-11-13T09:54:19Z
-#> 3 dp2            ext1   entry_form 2026-11-13T09:54:19Z
-#> 4 dp3            ext1   entry_form 2026-11-13T09:54:19Z
-#> 5 dp4            ext1   entry_form 2026-11-13T09:54:19Z
-#> 6 dp5            ext1   entry_form 2026-11-13T09:54:19Z
-#> 7 dp6            ext1   entry_form 2026-11-13T09:54:19Z
+#> 1 _metadata      ext1   entry_form 2026-11-30T23:01:00Z
+#> 2 dp1            ext1   entry_form 2026-11-30T23:01:00Z
+#> 3 dp2            ext1   entry_form 2026-11-30T23:01:00Z
+#> 4 dp3            ext1   entry_form 2026-11-30T23:01:00Z
+#> 5 dp4            ext1   entry_form 2026-11-30T23:01:00Z
+#> 6 dp5            ext1   entry_form 2026-11-30T23:01:00Z
+#> 7 dp6            ext1   entry_form 2026-11-30T23:01:00Z
 
 for (s in c("gencheva2022", "dewi2026")) {
   e <- extraction(s)
   id <- submit_study(path, s, e$metadata, e$data_points, person = "ext1", channel = "entry_form")
   accept_submission(path, s, id, person = "arb")
 }
-#> Submitted gencheva2022 (20261113T095419-ext1-extraction): 5 data point(s).
-#> Accepted 20261113T095419-ext1-extraction into data/gencheva2022.
-#> Submitted dewi2026 (20261113T095419-ext1-extraction): 4 data point(s).
-#> Accepted 20261113T095419-ext1-extraction into data/dewi2026.
+#> Submitted gencheva2022 (20261130T230100-ext1-extraction): 5 data point(s).
+#> Accepted 20261130T230100-ext1-extraction into data/gencheva2022.
+#> Submitted dewi2026 (20261130T230100-ext1-extraction): 4 data point(s).
+#> Accepted 20261130T230100-ext1-extraction into data/dewi2026.
 link_record(path, rid[3], "gencheva2022")   # this report has no DOI/PMID to match on
 ```
 
@@ -236,10 +236,10 @@ e1 <- extraction("vitoratos2010-ext1")
 e2 <- extraction("vitoratos2010-ext2")
 s1 <- submit_study(path, "vitoratos2010", e1$metadata, e1$data_points, person = "ext1",
                    channel = "entry_form")
-#> Submitted vitoratos2010 (20261113T095420-ext1-extraction): 4 data point(s).
+#> Submitted vitoratos2010 (20261130T230100-ext1-extraction): 4 data point(s).
 s2 <- submit_study(path, "vitoratos2010", e2$metadata, e2$data_points, person = "ext2",
                    channel = "csv_import")
-#> Submitted vitoratos2010 (20261113T095420-ext2-extraction): 4 data point(s).
+#> Submitted vitoratos2010 (20261130T230100-ext2-extraction): 4 data point(s).
 cmp <- compare_extractions(path, "vitoratos2010", c(s1, s2))
 names(cmp)[4:5] <- c("ext1", "ext2")
 table(agree = cmp$agree, part = cmp$part)
@@ -351,9 +351,9 @@ not change are kept.
 am <- amend_study(path, "gencheva2022", person = "ext1", note = "Onset subgroups linked to the PE total.",
                   groups = list(list(group_id = "pe_early", parent_group_id = "pe", onset = "early"),
                                 list(group_id = "pe_late", parent_group_id = "pe", onset = "late")))
-#> Submitted gencheva2022 (20261113T095420-ext1-extraction): 5 data point(s).
+#> Submitted gencheva2022 (20261130T230101-ext1-extraction): 5 data point(s).
 accept_submission(path, "gencheva2022", am, person = "arb")
-#> Accepted 20261113T095420-ext1-extraction into data/gencheva2022.
+#> Accepted 20261130T230101-ext1-extraction into data/gencheva2022.
 group_memberships(read_study(path, "gencheva2022")$metadata$groups, read_rules(path))
 #> # A tibble: 7 × 2
 #>   group_id category

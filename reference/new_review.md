@@ -87,7 +87,7 @@ p <- new_review(file.path(tempdir(), "my-review"), "IL-6 in preeclampsia",
                 groups = c("Preeclampsia", "Normotensive pregnancy"),
                 variable = "IL-6", unit = "pg/mL",
                 person_id = "ahj", person_name = "Anders", git = FALSE)
-#> Created metawoRld project at /tmp/Rtmpn5cnev/my-review
+#> Created metawoRld project at /tmp/RtmpSMtAol/my-review
 read_analyses(p)[[1]]$compare
 #> [1] "Preeclampsia"           "Normotensive pregnancy"
 ```

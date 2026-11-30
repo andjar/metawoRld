@@ -12,7 +12,12 @@ is merged line by line.
 ## Usage
 
 ``` r
-sync_project(path = ".", message = NULL, push = TRUE)
+sync_project(
+  path = ".",
+  message = NULL,
+  push = TRUE,
+  person = getOption("metawoRld.person")
+)
 ```
 
 ## Arguments
@@ -28,6 +33,11 @@ sync_project(path = ".", message = NULL, push = TRUE)
 - push:
 
   Send your changes? Defaults to `TRUE`. Set `FALSE` to only fetch.
+
+- person:
+
+  Optional person id used as Git author fallback if Git has no
+  `user.email` configured.
 
 ## Value
 

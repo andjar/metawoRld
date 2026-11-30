@@ -21,8 +21,11 @@ The key words MUST, SHOULD and MAY are used as in RFC 2119.
     Data Package](https://datapackage.org/) standard.
 3.  **Every value is traceable** to a person or tool, a source document
     and a place in it, and every change is logged.
-4.  **Generic core, project-specific forms.** What is extracted is
-    defined by the project’s forms, not by metawoRld.
+4.  **Extensible forms over opt-in profiles.** Storage, validation,
+    submissions, reconciliation, verification and file hashing work on
+    any form. Built-in group logic and meta-analyses operate on declared
+    form profiles (`bibliographic`, `groups`, `quantitative`) whose
+    standard fields projects may extend and tighten, but not break.
 5.  **Git is the history.** The project is a Git repository; metawoRld
     adds meaning (provenance, verification) but does not replace Git.
 
@@ -151,14 +154,16 @@ PRISMA counts are computed from these three files only.
 
 A form is a YAML file in `forms/` using the node format introduced in
 metawoRld 0.1 (`_type`, `_description`, `_required`, `_items`,
-`_values`, `_ref`, `_ref_allow`), plus a header:
+`_values`, `_ref`, `_ref_allow`, plus `_hash` and `_fact`), plus a
+header:
 
 ``` yaml
 _form:
   name: extraction          # must match the file name
   kind: extraction          # extraction | assessment
   version: 1.0.0            # semantic version; major = breaking change
-  entry:                    # how the entry form lays out tables (optional)
+  profiles: [bibliographic, groups, quantitative]   # optional declared profiles
+  entry:                    # how the entry form lays out tables and aligns extractions (optional)
     rows: variable_name
     columns: group_id
     cells: [value1, value2, value3, sample_size]
@@ -166,7 +171,35 @@ _form:
 ```
 
 - `forms/extraction.yml` MUST exist and MUST define `metadata` (object)
-  and `data_points` (array of objects).
+  and `data_points` (array of objects with a unique `measurement_id`).
+- Node annotations:
+  - `_hash: false` marks non-value fields on `data_points`
+    (e.g. `source`, `source_page`, `source_quote`, `notes`) whose edits
+    do not invalidate human verification or value-level provenance.
+    Defaults to `true`.
+  - `_fact: true` marks fields on `metadata.groups` that are inheritable
+    group facts (e.g. `category`, `onset`).
+- **Profiles** (`_form.profiles`) declare which built-in capabilities
+  the form conforms to. Projects MAY add custom fields, tighten enums,
+  refine descriptions, or make optional fields required, but MUST keep a
+  declared profile’s standard field names and compatible types:
+  - `bibliographic`: `metadata.{title, authors, year}` (plus optional
+    `doi`, `pmid`) — enables study labels,
+    [`suggest_study_id()`](https://andjar.github.io/metawoRld/reference/is_study_id.md),
+    record linking and cumulative plots.
+  - `groups`:
+    `metadata.groups[].{group_id, name, parent_group_id, sample_size}` —
+    enables hierarchical fact inheritance, categories, subgroup pooling
+    and refinement.
+  - `quantitative`:
+    `data_points[].{variable_name, group_id, method_id, statistic_type, value1, value2, value3, sample_size, unit, timepoint}`
+    and `metadata.methods[].{method_id, name, unit}` — enables
+    statistical value checks,
+    [`to_mean_sd()`](https://andjar.github.io/metawoRld/reference/to_mean_sd.md),
+    [`run_meta_analysis()`](https://andjar.github.io/metawoRld/reference/run_meta_analysis.md)
+    and the dashboard. Forms created before profiles were introduced
+    have their profiles inferred from their fields for backwards
+    compatibility.
 - An `assessment` form (screening, risk of bias) defines one object per
   study (or per record, for screening).
 - [`metawoRld::export_schemas()`](https://andjar.github.io/metawoRld/reference/export_schemas.md)

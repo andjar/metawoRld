@@ -5,7 +5,7 @@ List submissions
 ## Usage
 
 ``` r
-list_submissions(path = ".", study_id = NULL, status = NULL)
+list_submissions(path = ".", study_id = NULL, status = NULL, viewer = NULL)
 ```
 
 ## Arguments
@@ -22,6 +22,12 @@ list_submissions(path = ".", study_id = NULL, status = NULL)
 
   Only these statuses (`pending`, `accepted`, `rejected`, `superseded`).
   Defaults to all.
+
+- viewer:
+
+  Optional person id viewing the list. When set, pending submissions
+  marked `blind: true` from other people are hidden unless `viewer` has
+  the `arbiter` or `admin` role in `people.yml`.
 
 ## Value
 

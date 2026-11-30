@@ -1,7 +1,7 @@
 # Counts for a PRISMA 2020 flow diagram
 
 Computed only from `records.csv`, `screening.csv` and the accepted
-studies.
+studies (whose `study.yml` status is `"included"`).
 
 ## Usage
 
